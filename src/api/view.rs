@@ -70,16 +70,21 @@ pub struct ProductionView {
     pub clips_sold: NonNegativeAmount,
     pub income: Amount,
     pub last_sale_revenue: Amount,
+    #[serde(deserialize_with = "deserialize_view_integral::<_, MAX_LIVE_TRUST_BYTES>")]
     pub trust: IntegralAmount,
+    #[serde(deserialize_with = "deserialize_view_nonnegative::<_, MAX_LIVE_TRUST_BYTES>")]
     pub available_trust: NonNegativeAmount,
+    #[serde(deserialize_with = "deserialize_view_integral::<_, MAX_LIVE_TRUST_CURSOR_BYTES>")]
     pub next_trust_target: IntegralAmount,
     pub processors: IntegralAmount,
+    #[serde(deserialize_with = "deserialize_view_integral::<_, MAX_LIVE_TRUST_BYTES>")]
     pub memory: IntegralAmount,
+    #[serde(deserialize_with = "deserialize_view_nonnegative::<_, MAX_LIVE_STANDARD_OPS_BYTES>")]
     pub standard_ops: NonNegativeAmount,
     pub temporary_ops: NonNegativeAmount,
-    #[serde(deserialize_with = "deserialize_combined_ops")]
+    #[serde(deserialize_with = "deserialize_view_nonnegative::<_, MAX_LIVE_COMBINED_OPS_BYTES>")]
     pub combined_ops: NonNegativeAmount,
-    #[serde(deserialize_with = "deserialize_standard_ops_capacity")]
+    #[serde(deserialize_with = "deserialize_view_nonnegative::<_, MAX_LIVE_OPS_CAPACITY_BYTES>")]
     pub standard_ops_capacity: NonNegativeAmount,
     pub computing_hidden: bool,
     pub projects_hidden: bool,
@@ -90,30 +95,42 @@ pub struct ProductionView {
     pub console_messages: [String; 5],
 }
 
-fn deserialize_combined_ops<'de, D>(deserializer: D) -> Result<NonNegativeAmount, D::Error>
+// These are live View limits, not persistence limits. See the C01 integration
+// proof for the safe-revision, production and allocation bounds.
+const MAX_LIVE_TRUST_BYTES: usize = MAX_CANONICAL_BYTES + 1;
+const MAX_LIVE_TRUST_CURSOR_BYTES: usize = MAX_CANONICAL_BYTES + 15;
+const MAX_LIVE_OPS_CAPACITY_BYTES: usize = MAX_LIVE_TRUST_BYTES + 3;
+// The extra Memory digit requires a near-zero P relative to retained quantities;
+// its Ops cannot approach the widened cap within the safe revision budget.
+const MAX_LIVE_STANDARD_OPS_BYTES: usize = MAX_CANONICAL_BYTES + 3 + 1 + FRACTION_DIGITS;
+const MAX_LIVE_COMBINED_OPS_BYTES: usize = MAX_LIVE_STANDARD_OPS_BYTES + 1;
+
+fn deserialize_view_amount<'de, D, const LIMIT: usize>(deserializer: D) -> Result<Amount, D::Error>
 where
     D: Deserializer<'de>,
 {
-    // The sum of two decodable pools can gain a carry digit and can retain
-    // the decimal point and all fractional digits from the other pool.
-    const MAX_COMBINED_OPS_BYTES: usize = MAX_CANONICAL_BYTES + 1 + 1 + FRACTION_DIGITS;
     let text = String::deserialize(deserializer)?;
-    Amount::parse_with_byte_limit(&text, MAX_COMBINED_OPS_BYTES)
-        .map_err(D::Error::custom)?
-        .nonnegative()
+    Amount::parse_with_byte_limit(&text, LIMIT).map_err(D::Error::custom)
+}
+
+fn deserialize_view_integral<'de, D, const LIMIT: usize>(
+    deserializer: D,
+) -> Result<IntegralAmount, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_view_amount::<D, LIMIT>(deserializer)?
+        .integral()
         .map_err(D::Error::custom)
 }
 
-fn deserialize_standard_ops_capacity<'de, D>(deserializer: D) -> Result<NonNegativeAmount, D::Error>
+fn deserialize_view_nonnegative<'de, D, const LIMIT: usize>(
+    deserializer: D,
+) -> Result<NonNegativeAmount, D::Error>
 where
     D: Deserializer<'de>,
 {
-    // Retained Memory is a nonnegative integer. Multiplication by 1000
-    // appends exactly three digits for positive Memory, with no fraction.
-    const MAX_STANDARD_OPS_CAPACITY_BYTES: usize = MAX_CANONICAL_BYTES + 3;
-    let text = String::deserialize(deserializer)?;
-    Amount::parse_with_byte_limit(&text, MAX_STANDARD_OPS_CAPACITY_BYTES)
-        .map_err(D::Error::custom)?
+    deserialize_view_amount::<D, LIMIT>(deserializer)?
         .nonnegative()
         .map_err(D::Error::custom)
 }

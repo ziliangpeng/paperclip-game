@@ -860,7 +860,7 @@ fn retained_v4_combined_ops_decode_through_get_sse_and_reconnect() {
         invalid["game"]["temporary_ops"] = json!("9".repeat(16_385));
         assert!(serde_json::from_value::<GameView>(invalid).is_err());
         let mut invalid = serde_json::to_value(&got).unwrap();
-        invalid["game"]["combined_ops"] = json!("9".repeat(16_405));
+        invalid["game"]["combined_ops"] = json!("9".repeat(16_408));
         assert!(serde_json::from_value::<GameView>(invalid).is_err());
 
         let mut stream = SseClient::connect(server.address, None);
@@ -921,7 +921,7 @@ fn retained_v4_max_memory_capacity_decodes_through_get_sse_and_reconnect() {
     };
     let got = get(server.address);
     assert_capacity(&got);
-    let too_wide = format!("{capacity}0");
+    let too_wide = format!("{capacity}00");
     let noncanonical = format!("0{memory}");
     for invalid in [too_wide, noncanonical, "-1000".to_owned()] {
         let mut malformed = serde_json::to_value(&got).unwrap();

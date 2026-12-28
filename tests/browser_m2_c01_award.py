@@ -332,6 +332,116 @@ def run_retained_catch_up(m1: Any, unlock: Any, binary: Path, case: dict[str, An
     }
 
 
+def run_live_width_allocations(m1: Any, unlock: Any, binary: Path,
+                               case: dict[str, Any]) -> dict[str, Any]:
+    """Retained V4 live Views only: neither post-growth state is a reload claim."""
+    browser, state = case["browser"], case["state"]
+    nines = "9" * 16_384
+    limit = "1" + "0" * 16_384
+    next_two_trust = "1" + "0" * 16_383 + "1"
+    result = {}
+    for two_awards in (False, True):
+        kind = "add_memory" if two_awards else "make_paperclip"
+        seed_retained_checkpoint(case["database"], {
+            "lifetime_clips": "2999", "unused_clips": "2999", "unsold_clips": "0",
+            "clips_sold": "2999", "wire": "2001" if two_awards else "1", "trust": nines,
+            "next_trust_target": "3000", "trust_target_predecessor": "2000", "processors": "1",
+            "memory": nines if two_awards else "1", "creativity_speed": "1",
+            "standard_ops": "0", "temporary_ops": "0", "auto_clipper_revealed": two_awards,
+            "auto_clippers": "200100" if two_awards else "0", "auto_clipper_cost": "5",
+            "auto_clipper_rate": "0", "auto_clipper_production_accumulator": "0",
+            "console_messages": ["", "", "", "", unlock.ANNOUNCEMENT],
+        })
+        backend = restart_backend(binary, case, f"live-width-{kind}")
+        with closing(api.Client(case["port"])) as agent:
+            if two_awards:
+                before = unlock.wait_current(m1, agent,
+                    lambda view: view["game"]["lifetime_clips"] == "5000", "two real Trust awards")
+                assert before["game"]["trust"] == next_two_trust
+                assert before["game"]["available_trust"] == "1"
+                assert before["game"]["console_messages"][-2:] == [
+                    trust_announcement(3000), trust_announcement(5000)]
+                assert before["game"]["memory"] == nines
+            else:
+                before, _ = large_get(agent)
+                assert before["game"]["trust"] == nines and before["game"]["lifetime_clips"] == "2999"
+            expected = {**before["game"], **({
+                "memory": limit, "standard_ops_capacity": limit + "000", "available_trust": "0",
+                "console_messages": before["game"]["console_messages"][1:] +
+                ["Memory added, max operations increased."],
+            } if two_awards else {
+                "lifetime_clips": "3000", "wire": "0", "trust": limit,
+                "available_trust": "9" * 16_383 + "8", "next_trust_target": "5000",
+                "console_messages": before["game"]["console_messages"][1:] + [trust_announcement(3000)],
+            })}
+            # Run the native action while the bootstrap GET is still held, so
+            # both initial and updated DOM come from the real server stream.
+            state.hold_next_get = True
+            state.get_captured.clear()
+            state.get_release.clear()
+            try:
+                page, _, target = browser.new_page("/")
+                assert state.get_captured.wait(8)
+                initial = unlock.wait_dom(m1, page, lambda value: resources_match(value, before["game"]),
+                                          f"live-width native {kind} SSE baseline")
+                if two_awards:
+                    count = len(state.command_records)
+                    page.call("Page.bringToFront")
+                    page.evaluate("document.getElementById('add-memory').focus()")
+                    page.press("Space")
+                    record = m1.wait_commands(state, count + 1)[-1]
+                    m1.exact_command(record, kind)
+                    receipt = m1.wait_for(lambda: record.get("response_body"),
+                        lambda value: isinstance(value, dict), "real native max Memory response")
+                    assert receipt == record["response_body"]
+                    assert record["forwarded"] == 1 and record["response_status"] == 200
+                    assert receipt["status"] == "applied"
+                else:
+                    receipt = unlock.native_make(m1, page, state)["response_body"]
+                updated = unlock.wait_dom(m1, page, lambda value: resources_match(value, expected) and
+                                          int(value["revision"]) >= receipt["revision"],
+                                          f"live-width native {kind} SSE update")
+                assert initial["runId"] == updated["runId"] == before["run_id"]
+                assert state.get_record is not None and not state.get_record["delivered"]
+            finally:
+                state.get_release.set()
+            after, _ = large_get(agent)
+            assert_resources(after["game"], expected)
+            last_event_id = f"{initial['runId']}:{initial['revision']}"
+            with closing(api.SseClient(case["port"], last_event_id)) as stream:
+                reconnected = stream.read_event()
+                assert reconnected is not None and reconnected["run_id"] == before["run_id"]
+                assert reconnected["revision"] >= receipt["revision"]
+                assert_resources(reconnected["game"], expected)
+            close_page(browser, page, target)
+
+            # Hold SSE before its headers to prove native GET bootstrap of the
+            # same live width, independent of the active connection above.
+            state.hold_first_stream = True
+            state.first_stream_captured.clear()
+            state.first_stream_release.clear()
+            try:
+                page, _, target = browser.new_page("/")
+                assert state.first_stream_captured.wait(8)
+                reopened = unlock.wait_dom(m1, page, lambda value: resources_match(value, expected),
+                                           f"live-width native {kind} GET bootstrap")
+                assert reopened["runId"] == before["run_id"]
+            finally:
+                state.first_stream_release.set()
+            close_page(browser, page, target)
+        result[kind] = {
+            "runId": before["run_id"], "nativeInitialRevision": initial["revision"],
+            "receiptRevision": receipt["revision"], "nativeSseRevision": updated["revision"],
+            "getRevision": after["revision"], "reconnectLastEventId": last_event_id,
+            "reconnectRevision": reconnected["revision"], "nativeGetRevision": reopened["revision"],
+            "trustDigits": len(expected["trust"]), "memoryDigits": len(expected["memory"]),
+            "capacityDigits": len(expected["standard_ops_capacity"]),
+            "nextTarget": expected["next_trust_target"],
+        }
+        backend.stop()
+    return result
+
+
 def check_award_decoder_boundary(page: Any, fresh: dict[str, Any]) -> list[int]:
     # Exercise the production decoder inside Chrome without claiming a restart
     # through the separate snapshot Amount limit.
@@ -763,6 +873,7 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
             exact_ledgers.prec = len(str(large_target)) + 18
             large = run_large_award(m1, unlock, binary, case, target_index, predecessor, large_target)
         retained_catch_up = run_retained_catch_up(m1, unlock, binary, case)
+        live_width_allocations = run_live_width_allocations(m1, unlock, binary, case)
         result = {
             "status": "pass", "publicStateInjection": False,
             "freshLocked": {"native": locked_dom["computingHidden"], "capacity": "1000"},
@@ -791,6 +902,7 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
         "decoderAwardTargetDigits": decoder_award_digits,
         "allocationPending": allocation_evidence, "largeAward": large,
         "playable": playable, "retainedCatchUp": retained_catch_up,
+        "liveWidthAllocations": live_width_allocations,
         "chromeExit": case["chromeExit"], "backendExit": case["backendExit"],
     }
     print("NATIVE_M2_C01_AWARD_EVIDENCE=" + json.dumps(evidence, separators=(",", ":")), flush=True)

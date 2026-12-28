@@ -21,11 +21,21 @@ hashes. An old marker or this file alone is not an execution result.
   play. Catch-up starts with Wire for one production tick that crosses 3,000, 5,000,
   8,000 and 13,000; GET, SSE, native render and the committed cursor agree.
   Later ticks, a same-key retry and the restarted run add no duplicate.
+  `liveWidthAllocations` is two separate accepted V4 fixtures: native Make
+  widens live Trust, and a two-target production tick grants one available
+  Trust for native Add Memory, widening both Memory and its capacity. Both
+  actions are observed through live SSE, current GET and same-run reconnect;
+  this is not a claim that the oversized state can be reloaded from disk.
 - **Engine/API/storage**: `cargo test --locked --all-targets` on Linux x86_64.
   The fake-clock writer tests are controlled scheduling evidence, not real
   wall-clock observations. `tests/persistence.rs` uses actual SQLite schema
   fixtures, including V1/V2/V3 migration and post-migration allocation; these
   are separate from the fresh playable sequence's actual V4 restart.
+  `src/api/tests.rs` runs typed socket-level GET/SSE/reconnect from accepted
+  V4 states with a controlled clock: both first-tick overflow cases, exact
+  16,406-byte standard and 16,407-byte combined Ops, Trust/available Trust
+  overflow, Trust cursor carry, and live Memory/capacity overflow. The PR's
+  Assumptions table gives the field bounds and the separate #50 reload scope.
 - **Numeric**: `python3 -B scripts/check_m2_c01_evidence.py` on Linux x86_64.
   Search the job log for `NATIVE_M2_C01_EVALUATOR_EVIDENCE` and `NATIVE_C01`.
   This runs the production evaluator, raw overflow, historical replay,
