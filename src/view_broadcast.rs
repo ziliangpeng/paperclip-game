@@ -212,16 +212,21 @@ mod tests {
         assert_eq!(broadcast.active_connections(), 1);
         assert_eq!(initial.revision, 0);
 
+        let mut writer_views = handle.subscribe();
         let mut expected_updates = 0;
         timeout(Duration::from_secs(5), async {
             while !updates.is_closed() {
+                let queued = updates.len();
                 expected_updates += 100;
                 clock.advance(Duration::from_secs(1));
-                loop {
-                    let current = handle.view();
-                    if current.game.clock.update_count() >= expected_updates {
-                        break;
-                    }
+                writer_views
+                    .wait_for(|view| view.game.clock.update_count() >= expected_updates)
+                    .await
+                    .expect("writer remains observable");
+                // The runtime watch can coalesce a whole batch. Wait for the
+                // publisher to enqueue or disconnect before advancing again.
+                // Checking the length does not consume any queued frame.
+                while updates.len() == queued && !updates.is_closed() {
                     tokio::task::yield_now().await;
                 }
                 assert!(updates.len() <= VIEW_QUEUE_CAPACITY);
@@ -229,6 +234,7 @@ mod tests {
         })
         .await
         .expect("unpolled product connection reaches its explicit lag disconnect");
+        assert_eq!(updates.len(), VIEW_QUEUE_CAPACITY, "lag fills the queue");
         let progressed = handle.view();
         assert!(progressed.game.clock.update_count() >= 100);
         assert!(progressed.revision >= 100);
