@@ -1,10 +1,16 @@
+use num_bigint::BigInt;
 use paperclip_game::game::amount::{Amount, IntegralAmount, NonNegativeAmount, SafeU64};
+use paperclip_game::game::economy::EconomyError;
+use paperclip_game::game::evaluator::creativity_speed;
 use paperclip_game::health::{PersistenceHealth, PersistencePhase};
 use paperclip_game::persistence::{
-    DEFAULT_SNAPSHOT_INTERVAL, LoadOrigin, PersistenceWorker, SnapshotStore, StorageError,
-    WorkerOptions,
+    DEFAULT_SNAPSHOT_INTERVAL, LoadOrigin, PersistenceWorker, RuntimePersistence, SnapshotStore,
+    StorageError, WorkerOptions,
 };
-use paperclip_game::snapshot::{Snapshot, SnapshotError};
+use paperclip_game::runtime::{
+    Command, CommandId, CommandReceipt, CommandRejection, GameRuntime, RuntimeHandle, RuntimeView,
+};
+use paperclip_game::snapshot::{ProSnapshot, Snapshot, SnapshotError};
 use paperclip_game::startup::{self, StartupSnapshot};
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
@@ -1237,6 +1243,224 @@ fn actual_schema_one_migration_is_complete_idempotent_and_has_no_inferred_sales(
     }
     eprintln!(
         "actual schema 1 migration: retained revision 77, clock 1, RNG, eight produced clips and no offline sales; version 4 repeat opens byte-identical"
+    );
+}
+
+fn allocation_count(whole: &BigInt) -> IntegralAmount {
+    Amount::from_i128(1)
+        .multiply_integer(whole)
+        .integral()
+        .unwrap()
+}
+
+fn terminal_commands(view: &RuntimeView) -> u64 {
+    view.process.applied_commands + view.process.rejected_commands + view.process.retry_hits
+}
+
+async fn execute_allocation(
+    handle: &RuntimeHandle,
+    command: Command,
+) -> (CommandReceipt, RuntimeView) {
+    let mut views = handle.subscribe();
+    let processed = terminal_commands(&views.borrow());
+    let receipt = handle.execute(command).await.unwrap();
+    // Rejections and retries need not increase the revision. Wait for their
+    // publication too, not an older view that happens to satisfy the receipt.
+    let published = tokio::time::timeout(
+        Duration::from_secs(3),
+        views.wait_for(|view| terminal_commands(view) > processed),
+    )
+    .await
+    .expect("bounded writer publication")
+    .expect("writer stays open")
+    .clone();
+    (receipt, published)
+}
+
+fn assert_allocation_state(view: &RuntimeView, expected: &ProSnapshot, revision_offset: u64) {
+    let actual = &view.game.pro;
+    assert_eq!(actual.trust, expected.trust);
+    assert_eq!(actual.processors, expected.processors);
+    assert_eq!(actual.memory, expected.memory);
+    assert_eq!(actual.next_trust_target, expected.next_trust_target);
+    assert_eq!(
+        actual.trust_target_predecessor,
+        expected.trust_target_predecessor
+    );
+    assert_eq!(actual.creativity_speed, expected.creativity_speed);
+    assert_eq!(actual.standard_ops, expected.standard_ops);
+    assert_eq!(actual.temporary_ops, expected.temporary_ops);
+    assert_eq!(actual.console_messages, expected.console_messages);
+    // Each independent clock tick advances both values. Only a committed
+    // command may advance the revision without a logical update.
+    assert_eq!(
+        view.revision - view.game.clock.update_count(),
+        revision_offset
+    );
+}
+
+#[tokio::test]
+async fn actual_schema_migrations_preserve_processor_allocation_boundaries() {
+    // Lock the test inputs to the PCG-026 endpoint, not whichever endpoint the
+    // evaluator under test happens to expose.
+    let upper = BigInt::from(1u8) << 923usize;
+    // The pinned P2 Amount is the native small-2 reference. The separate
+    // evaluator tests check U numerically; here its result must survive the writer.
+    let p2 = Amount::parse("1.645271921560140793")
+        .unwrap()
+        .nonnegative()
+        .unwrap();
+    let upper_speed = creativity_speed(&allocation_count(&upper)).unwrap();
+    assert!(!upper_speed.amount().is_zero());
+    let cases = [
+        (
+            "P+1=1",
+            BigInt::from(0u8),
+            2u8,
+            Ok(NonNegativeAmount::zero()),
+        ),
+        ("P+1=2", BigInt::from(1u8), 2u8, Ok(p2)),
+        ("P+1=U", &upper - 1u8, 2u8, Ok(upper_speed)),
+        (
+            "P=U",
+            upper.clone(),
+            1u8,
+            Err(EconomyError::ProcessorEvaluatorDomain),
+        ),
+        (
+            "P>U",
+            &upper + 1u8,
+            1u8,
+            Err(EconomyError::ProcessorEvaluatorDomain),
+        ),
+        (
+            "P=U and full",
+            upper,
+            0u8,
+            Err(EconomyError::TrustCapacityFull),
+        ),
+    ];
+    let p = Command::add_processor(CommandId::new(1).unwrap());
+    let m = Command::add_memory(CommandId::new(2).unwrap());
+    for schema in [1, 2, 3] {
+        for (case, retained_p, available, speed) in &cases {
+            let directory = TestDirectory::new();
+            let path = directory.database();
+            // Keep production below its first target and Funds below reveal so
+            // ordinary wall-clock ticks cannot alter the allocation fields.
+            let mut expected = actual_legacy_state();
+            expected.pro.processors = allocation_count(retained_p);
+            expected.pro.trust = allocation_count(&(retained_p + 1u8 + *available));
+            expected.pro.computing_hidden = false;
+            expected.pro.projects_hidden = false;
+            if schema == 3 {
+                expected.pro.console_messages[4] = "Trust-Constrained Self-Modification".to_owned();
+            }
+            match schema {
+                1 => {
+                    write_actual_schema_one(&directory, &expected, "");
+                }
+                2 => write_actual_schema_two(&directory, &expected),
+                3 => write_actual_schema_three(&directory, &expected),
+                _ => unreachable!(),
+            }
+            let startup = open(&path);
+            assert_eq!(
+                startup.origin,
+                LoadOrigin::Migrated,
+                "schema {schema}: {case}"
+            );
+            assert_eq!(startup.capture_sequence, 3);
+            assert_eq!(state_snapshot(&startup.state, startup.revision), expected);
+            assert_eq!(
+                payload(&path).into_bytes(),
+                expected.to_canonical_bytes().unwrap()
+            );
+
+            let mut revision_offset = startup.revision - startup.state.clock.update_count();
+            let runtime =
+                GameRuntime::start_from_snapshot(startup.state, startup.revision).unwrap();
+            let handle = runtime.handle();
+            let persistence = RuntimePersistence::start(
+                &handle,
+                startup.store,
+                startup.revision,
+                startup.capture_sequence,
+            )
+            .unwrap();
+            let (first_p, view) = execute_allocation(&handle, p.clone()).await;
+            match speed {
+                Ok(speed) => {
+                    assert_eq!(first_p.result, Ok(()), "schema {schema}: {case}");
+                    expected.pro.processors = allocation_count(&(retained_p + 1u8));
+                    expected.pro.creativity_speed = speed.clone();
+                    expected.pro.console_messages.rotate_left(1);
+                    expected.pro.console_messages[4] =
+                        "Processor added: standard Ops rate +10/s; Creativity speed recomputed."
+                            .to_owned();
+                    revision_offset += 1;
+                }
+                Err(error) => assert_eq!(
+                    first_p.result,
+                    Err(CommandRejection::Economy(*error)),
+                    "schema {schema}: {case}"
+                ),
+            }
+            assert_allocation_state(&view, &expected.pro, revision_offset);
+
+            let (first_m, view) = execute_allocation(&handle, m.clone()).await;
+            if *available == 0 {
+                assert_eq!(
+                    first_m.result,
+                    Err(CommandRejection::Economy(EconomyError::TrustCapacityFull))
+                );
+            } else {
+                // There is one slot left after the Processor success or domain
+                // rejection. Memory may fill it even for a retained P above U.
+                assert_eq!(first_m.result, Ok(()));
+                expected.pro.memory = IntegralAmount::from_i128(2);
+                expected.pro.console_messages.rotate_left(1);
+                expected.pro.console_messages[4] =
+                    "Memory added, max operations increased.".to_owned();
+                revision_offset += 1;
+            }
+            assert_eq!(
+                view.game.pro.standard_ops_capacity().unwrap().to_string(),
+                if *available == 0 { "1000" } else { "2000" }
+            );
+            assert_allocation_state(&view, &expected.pro, revision_offset);
+            assert!(view.game.pro.available_trust_capacity().amount().is_zero());
+
+            for (command, original) in [(p.clone(), first_p), (m.clone(), first_m)] {
+                let (replay, view) = execute_allocation(&handle, command).await;
+                assert_eq!(
+                    replay, original,
+                    "same key keeps the first terminal receipt"
+                );
+                assert_allocation_state(&view, &expected.pro, revision_offset);
+            }
+            let fresh_key = Command::add_processor(CommandId::new(3).unwrap());
+            let (full, view) = execute_allocation(&handle, fresh_key).await;
+            assert_eq!(
+                full.result,
+                Err(CommandRejection::Economy(EconomyError::TrustCapacityFull))
+            );
+            assert_allocation_state(&view, &expected.pro, revision_offset);
+
+            runtime.shutdown().await.unwrap();
+            let final_view = handle.view();
+            assert_allocation_state(&final_view, &expected.pro, revision_offset);
+            let saved = state_snapshot(&final_view.game, final_view.revision);
+            let stopped = persistence.shutdown(final_view).await.unwrap();
+            assert_eq!(stopped.last_committed_revision, Some(saved.revision.get()));
+            let restored = open(&path);
+            assert_eq!(restored.origin, LoadOrigin::Restored);
+            assert!(restored.capture_sequence > 3);
+            assert_eq!(state_snapshot(&restored.state, restored.revision), saved);
+        }
+    }
+    eprintln!(
+        "C01 migration: SQLite schemas 1/2/3 -> V4; P+1=1/2/U applied, outward vs full rejected, Memory and same-key replay verified, final V4 restored"
     );
 }
 

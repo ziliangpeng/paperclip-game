@@ -6,7 +6,7 @@
 
 use crate::game::amount::{Amount, IntegralAmount, NonNegativeAmount, SafeU64};
 use crate::game::clock::ClockState;
-use crate::game::economy::refresh_demand;
+use crate::game::economy::{refresh_demand, valid_console_message};
 use crate::game::evaluator::DECISION_LIMIT;
 use crate::game::rng::{GameRng, RngStateError};
 use crate::game::state::{GameState, ProState};
@@ -576,9 +576,10 @@ fn validate_current_pro(state: &ProState) -> Result<(), SnapshotError> {
         return Err(SnapshotError::DomainViolation);
     }
     if state.auto_clipper_cost < Amount::from_i128(5)
-        || state.console_messages.iter().any(|message| {
-            message.len() > 256 || !message.is_ascii() || message.chars().any(char::is_control)
-        })
+        || state
+            .console_messages
+            .iter()
+            .any(|message| !valid_console_message(message))
     {
         return Err(SnapshotError::DomainViolation);
     }
@@ -741,7 +742,8 @@ mod tests {
     use crate::game::amount::MAX_SAFE_JSON_INTEGER;
     use crate::game::clock::UPDATE_QUANTUM_NANOS;
     use crate::game::conversion::convert_one_wire;
-    use crate::game::economy::{advance_auto_clippers, advance_fast_phase};
+    use crate::game::economy::{advance_auto_clippers, advance_fast_phase, observe_trust_targets};
+    use num_bigint::BigInt;
 
     fn rich_state() -> GameState {
         let mut rng = GameRng::from_test_seed([0x5au8; 32]);
@@ -807,6 +809,58 @@ mod tests {
         refresh_demand(&mut state.pro).unwrap();
         state.clock = ClockState::from_snapshot_parts(251, 1, 51, 1, 14_000_000, 156).unwrap();
         state
+    }
+
+    #[test]
+    fn captures_exact_trust_awards_at_and_above_amount_decode_width() {
+        let mut previous = BigInt::from(0u8);
+        let mut target = BigInt::from(1_000u16);
+        for _ in 1..78_384 {
+            (previous, target) = (target.clone(), previous + target);
+        }
+        let successor = &previous + &target;
+        let target_text = target.to_string();
+        let successor_text = successor.to_string();
+        assert_eq!(target_text.len(), 16_384);
+        assert_eq!(successor_text.len(), 16_385);
+
+        let mut state = GameState::fresh(GameRng::from_test_seed([0x51u8; 32]));
+        let amount = |whole: &BigInt| Amount::from_i128(1).multiply_integer(whole);
+        state.pro.trust_target_predecessor = amount(&previous).integral().unwrap();
+        state.pro.next_trust_target = amount(&target).integral().unwrap();
+        state.pro.lifetime_clips = amount(&(&target - 1u8)).nonnegative().unwrap();
+        state.pro.unused_clips = state.pro.lifetime_clips.clone();
+        state.pro.clips_sold = state.pro.lifetime_clips.clone();
+        state.pro.wire = amount(&(&previous + 1u8)).nonnegative().unwrap();
+        state.pro.auto_clippers = Amount::parse(&format!("1{}", "0".repeat(16_383)))
+            .unwrap()
+            .integral()
+            .unwrap();
+        state.pro.auto_clipper_revealed = true;
+        let entry = Snapshot::capture(&state, 0).unwrap();
+        let bytes = entry.to_canonical_bytes().unwrap();
+        let decoded = Snapshot::from_canonical_bytes(&bytes).unwrap();
+        let mut state = decoded.restore().unwrap().state;
+
+        // This producer count spends the seeded Wire in 536 ten-ms ticks.
+        let ticks = 536;
+        for revision in 1..=ticks {
+            advance_auto_clippers(&mut state, revision % 100 == 0).unwrap();
+            observe_trust_targets(&mut state.pro).unwrap();
+        }
+        assert_eq!(state.pro.wire, NonNegativeAmount::zero());
+        assert_eq!(state.pro.trust, IntegralAmount::from_i128(4));
+        let captured = Snapshot::capture(&state, ticks).unwrap();
+        captured.to_canonical_bytes().unwrap();
+        let suffix = " reached: +1 Trust; Processor/Memory capacity increased.";
+        assert_eq!(
+            captured.pro.console_messages[3],
+            format!("Trust target {target_text}{suffix}")
+        );
+        assert_eq!(
+            captured.pro.console_messages[4],
+            format!("Trust target {successor_text}{suffix}")
+        );
     }
 
     fn assert_same_state(left: &GameState, right: &GameState) {

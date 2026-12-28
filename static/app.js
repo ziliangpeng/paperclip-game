@@ -1,6 +1,6 @@
 // Native application wiring: server Views are the only resource authority.
 
-import {GameViewSynchronizer, assertCompleteGameView, parseTransportJson} from "/static/stream.js";
+import {GameViewSynchronizer, MAX_VIEW_RESPONSE_BYTES, assertCompleteGameView, parseTransportJson} from "/static/stream.js";
 import {GameCommandRunner, readBoundedJson} from "/static/commands.js";
 import {renderView} from "/static/view-model.js";
 
@@ -153,7 +153,7 @@ async function fetchCurrentView() {
     if (mediaType !== "application/json" || contentType.includes(",")) {
       throw new Error("invalid View content type");
     }
-    const view = assertCompleteGameView(await readBoundedJson(response));
+    const view = assertCompleteGameView(await readBoundedJson(response, MAX_VIEW_RESPONSE_BYTES, "View"));
     // Adoption, not HTTP success or an ignored lower/equal View, owns recovery text.
     synchronizer.acceptGet(token, view);
   } catch (error) {

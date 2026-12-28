@@ -61,6 +61,23 @@ fn exact_p_conversion_covers_binary53_and_ties_to_even() {
 }
 
 #[test]
+fn exact_ratio_conversion_checks_both_sides_and_the_tie_at_overflow() {
+    // Halfway from f64::MAX to 2^1024. The upper significand is even;
+    // ties round there and overflow with exponent 1024.
+    let midpoint: BigInt = (BigInt::from(1u8) << 1024_usize) - (BigInt::from(1u8) << 970_usize);
+    let below = ratio(&midpoint - 1u8, 1).to_f64().unwrap();
+    assert_eq!(below.to_bits(), f64::MAX.to_bits());
+    assert_eq!(
+        ratio(midpoint.clone(), 1).to_f64(),
+        Err(EvaluatorError::NonFinite)
+    );
+    assert_eq!(
+        ratio(midpoint + 1u8, 1).to_f64(),
+        Err(EvaluatorError::NonFinite)
+    );
+}
+
+#[test]
 fn final_amount_conversion_is_one_exact_dyadic_toward_zero_step() {
     assert_eq!(
         processor_speed_to_amount(0.0).unwrap(),
@@ -81,21 +98,37 @@ fn final_amount_conversion_is_one_exact_dyadic_toward_zero_step() {
         Err(EvaluatorError::InvalidDomain)
     );
 
-    let grid = 1e-18_f64;
-    let below = f64::from_bits(grid.to_bits() - 1);
-    let above = f64::from_bits(grid.to_bits() + 1);
+    // The nearest dyadic to 10^-18 lies above the actual decimal boundary.
+    let nearest = 1e-18_f64;
+    let below = f64::from_bits(nearest.to_bits() - 1);
+    let above = f64::from_bits(nearest.to_bits() + 1);
     assert_eq!(
         processor_speed_to_amount(below).unwrap(),
         NonNegativeAmount::zero()
     );
     assert_eq!(
-        processor_speed_to_amount(grid).unwrap().to_string(),
+        processor_speed_to_amount(nearest).unwrap().to_string(),
         "0.000000000000000001"
     );
     assert_eq!(
         processor_speed_to_amount(above).unwrap().to_string(),
         "0.000000000000000001"
     );
+
+    // In contrast, 2^-18 times 10^18 is exactly 5^18 grid units.
+    let exact = f64::from_bits((1023_u64 - 18) << 52);
+    let below = f64::from_bits(exact.to_bits() - 1);
+    let above = f64::from_bits(exact.to_bits() + 1);
+    for (value, expected) in [
+        (below, "0.000003814697265624"),
+        (exact, "0.000003814697265625"),
+        (above, "0.000003814697265625"),
+    ] {
+        assert_eq!(
+            processor_speed_to_amount(value).unwrap().to_string(),
+            expected
+        );
+    }
 
     let decimal = 0.1_f64;
     let below = f64::from_bits(decimal.to_bits() - 1);
@@ -138,7 +171,7 @@ fn p2_is_positive_and_repeated_p_is_bit_and_amount_identical() {
 /// production evaluator, so the subsequent Decimal reference run cannot use a
 /// private numeric substitute. Output is a path-free canonical NATIVE_C01 table.
 #[test]
-#[ignore = "large native observation; standard mac/Linux replay is references_replay"]
+#[ignore = "native observation runs separately from the ordinary historical replay"]
 fn native_processor_reference_sweep() {
     use paperclip_game::game::evaluator::{ProcessorSpeedStages, processor_domain_upper};
     use std::fs;
@@ -151,6 +184,7 @@ fn native_processor_reference_sweep() {
         });
     let body = fs::read_to_string(path).expect("read deterministic native requests");
     assert!(processor_domain_upper() > BigInt::from(1u8));
+    println!();
     let print_stages = |stages: ProcessorSpeedStages| {
         let amount = processor_speed_to_amount(stages.composite).expect("finite native Amount");
         for _ in 0..2 {
