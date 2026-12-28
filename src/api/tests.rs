@@ -781,7 +781,10 @@ struct TypedViewStream(BufReader<TcpStream>);
 
 impl TypedViewStream {
     fn connect(address: SocketAddr, last_event_id: Option<&str>) -> Self {
-        Self(BufReader::new(connect_active_stream(address, last_event_id)))
+        Self(BufReader::new(connect_active_stream(
+            address,
+            last_event_id,
+        )))
     }
 
     fn next(&mut self) -> (String, GameView) {
@@ -836,7 +839,10 @@ fn retained_server(state: &GameState) -> (TestServer, Arc<TestClock>) {
     let gate = Arc::new(CommandTestGate::default());
     gate.release();
     let clock = Arc::new(TestClock::new());
-    (TestServer::start(retained.state, gate, Arc::clone(&clock)), clock)
+    (
+        TestServer::start(retained.state, gate, Arc::clone(&clock)),
+        clock,
+    )
 }
 
 fn retained_computing(lifetime: &str, wire: &str) -> GameState {
@@ -887,7 +893,10 @@ async fn retained_first_tick_ops_width_overflow_decodes_live() {
     let zeros = "0".repeat(MAX_CANONICAL_BYTES - 1);
     let nines = "9".repeat(MAX_CANONICAL_BYTES);
     let large = format!("1{zeros}");
-    for (start, next) in [(&large, format!("{large}.1")), (&nines, format!("{nines}.1"))] {
+    for (start, next) in [
+        (&large, format!("{large}.1")),
+        (&nines, format!("{nines}.1")),
+    ] {
         let mut state = retained_computing("2000", "0");
         state.pro.memory = integral(&large);
         state.pro.standard_ops = nonnegative(start);
@@ -921,7 +930,10 @@ async fn retained_max_standard_and_combined_ops_decode_live() {
     let mut stream = TypedViewStream::connect(server.address, None);
     let (initial_id, initial) = stream.next();
     assert_eq!(initial, typed_get(server.address).await);
-    assert_eq!(initial.game.standard_ops.to_string(), "0.000000000000000001");
+    assert_eq!(
+        initial.game.standard_ops.to_string(),
+        "0.000000000000000001"
+    );
     drop(stream);
 
     // Two clock jumps below the existing 60 s discontinuity threshold;
@@ -947,7 +959,10 @@ async fn retained_max_standard_and_combined_ops_decode_live() {
     assert_eq!(combined.revision.get(), 10_000);
     assert_eq!(combined.game.standard_ops.to_string(), capacity);
     assert_eq!(combined.game.standard_ops_capacity.to_string(), capacity);
-    let sum = format!("1{}.000000000000000001", "0".repeat(MAX_CANONICAL_BYTES + 3));
+    let sum = format!(
+        "1{}.000000000000000001",
+        "0".repeat(MAX_CANONICAL_BYTES + 3)
+    );
     assert_eq!(sum.len(), 16_407);
     assert_eq!(combined.game.combined_ops.to_string(), sum);
     drop(stream);
@@ -1046,12 +1061,17 @@ async fn retained_large_trust_cursor_and_available_trust_decode_live() {
     let (id, initial) = stream.next();
     assert_eq!(initial, typed_get(server.address).await);
     assert_eq!(
-        post(server.address, command("max-cursor-make")).await.status,
+        post(server.address, command("max-cursor-make"))
+            .await
+            .status,
         200
     );
     let (_, awarded) = stream.next();
     assert_eq!(awarded.game.lifetime_clips.to_string(), format!("8{zeros}"));
-    assert_eq!(awarded.game.next_trust_target.to_string(), format!("15{zeros}"));
+    assert_eq!(
+        awarded.game.next_trust_target.to_string(),
+        format!("15{zeros}")
+    );
     assert_eq!(awarded.game.trust.to_string(), format!("10{zeros}"));
     assert_eq!(
         awarded.game.available_trust.amount(),
