@@ -532,10 +532,19 @@ mod tests {
     #[test]
     fn processor_raw_composition_rejects_nonfinite_stages_without_domain_bypass() {
         let next_dyadic = libm::scalbn(1.0, 924);
-        assert!(normalized_processor_power(next_dyadic).unwrap().is_finite());
-        assert_eq!(
-            evaluate_processor_curve(next_dyadic),
-            Err(EvaluatorError::NonFinite)
+        let logarithm = libm::log10(next_dyadic);
+        let power = normalized_processor_power(next_dyadic).unwrap();
+        assert!(next_dyadic.is_finite() && logarithm.is_finite() && power.is_finite());
+        let product = logarithm * power;
+        assert_eq!(product, f64::INFINITY);
+        let error = evaluate_processor_curve(next_dyadic).unwrap_err();
+        assert_eq!(error, EvaluatorError::NonFinite);
+        println!(
+            "\nRAW_C01 {:016x} {:016x} {:016x} {:016x} ERR {error:?}",
+            next_dyadic.to_bits(),
+            logarithm.to_bits(),
+            power.to_bits(),
+            product.to_bits(),
         );
         for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(

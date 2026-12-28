@@ -51,8 +51,8 @@ export function makePaperclipCommand(commandId) {
 }
 
 // Preserve every numeric JSON primitive as parsed with its lexical integer rule.
-export async function readBoundedJson(response) {
-  if (response.body === null) throw new ResponseValidationError("empty command response");
+export async function readBoundedJson(response, maxBytes = MAX_RESPONSE_BYTES, label = "command") {
+  if (response.body === null) throw new ResponseValidationError(`empty ${label} response`);
   const reader = response.body.getReader();
   const chunks = [];
   let size = 0;
@@ -61,9 +61,9 @@ export async function readBoundedJson(response) {
       const {done, value} = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > MAX_RESPONSE_BYTES) {
-        await reader.cancel("command response limit");
-        throw new ResponseValidationError("oversized command response");
+      if (size > maxBytes) {
+        await reader.cancel(`${label} response limit`);
+        throw new ResponseValidationError(`oversized ${label} response`);
       }
       chunks.push(value);
     }

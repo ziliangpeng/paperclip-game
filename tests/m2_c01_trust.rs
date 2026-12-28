@@ -148,6 +148,53 @@ fn exact_target_table_multi_crossings_replays_and_fixed_words() {
     }
 }
 
+fn trust_announcement(target: &str) -> String {
+    format!("Trust target {target} reached: +1 Trust; Processor/Memory capacity increased.")
+}
+
+#[test]
+fn adjacent_161_digit_targets_emit_distinct_exact_announcements() {
+    // 1000 * F_753 and 1000 * F_754, using F_0 = 0 and F_1 = 1.
+    let first = "10428170087510142513003057669962087616734396610851957661841082666377879726632480\
+         951238815619001048548750831415087300271897784233814999629327476879216245414498000";
+    let second = "16873133642056375905587710582599649871950164914626667247549740605066847393904820\
+         916710717780724785740147644757432744668969451486247747335959167429000482522247000";
+    assert_eq!(first.len(), 161);
+    assert_eq!(second.len(), 161);
+    let first_amount = Amount::parse(first).unwrap();
+    let second_amount = Amount::parse(second).unwrap();
+    let predecessor = (&second_amount - &first_amount).to_string();
+    let successor = (&first_amount + &second_amount).to_string();
+
+    let mut state = fresh_state();
+    set_lifetime(&mut state.pro, &predecessor);
+    observe_trust_targets(&mut state.pro).unwrap();
+    assert_eq!(state.pro.next_trust_target.to_string(), first);
+    assert_eq!(state.pro.trust.to_string(), "751");
+
+    for (target, next, trust) in [(first, second, "752"), (second, successor.as_str(), "753")] {
+        let just_below = Amount::from_mantissa(Amount::parse(target).unwrap().mantissa() - 1u8);
+        set_lifetime(&mut state.pro, &just_below.to_string());
+        let before = state.pro.clone();
+        observe_trust_targets(&mut state.pro).unwrap();
+        assert_eq!(state.pro, before);
+
+        set_lifetime(&mut state.pro, target);
+        observe_trust_targets(&mut state.pro).unwrap();
+        assert_eq!(state.pro.trust.to_string(), trust);
+        assert_eq!(state.pro.trust_target_predecessor.to_string(), target);
+        assert_eq!(state.pro.next_trust_target.to_string(), next);
+        assert_eq!(state.pro.console_messages[4], trust_announcement(target));
+        let crossed = state.pro.clone();
+        observe_trust_targets(&mut state.pro).unwrap();
+        assert_eq!(state.pro, crossed);
+    }
+    assert_eq!(
+        state.pro.console_messages[3..],
+        [trust_announcement(first), trust_announcement(second)]
+    );
+}
+
 #[test]
 fn beyond_five_awards_retain_each_trust_increment_and_latest_five_messages() {
     let mut state = fresh_state();
@@ -156,19 +203,11 @@ fn beyond_five_awards_retain_each_trust_increment_and_latest_five_messages() {
     assert_eq!(state.pro.trust.to_string(), "8"); // 6 targets: 3000..34000
     assert_eq!(state.pro.next_trust_target.to_string(), "55000");
     assert_eq!(state.pro.trust_target_predecessor.to_string(), "34000");
-    let messages = state.pro.console_messages.join("\n");
-    assert!(!messages.contains("Trust target 3000 reached"));
-    for present in [
-        "Trust target 5000 reached",
-        "Trust target 8000 reached",
-        "Trust target 13000 reached",
-        "Trust target 21000 reached",
-        "Trust target 34000 reached",
-    ] {
-        assert_eq!(messages.matches(present).count(), 1);
-    }
-    // Exactly six awards, but the pre-existing five-line surface holds only five.
-    assert_eq!(state.pro.console_messages.len(), 5);
+    // Exactly six awards, but only the latest five messages, in chronological order.
+    assert_eq!(
+        state.pro.console_messages,
+        ["5000", "8000", "13000", "21000", "34000"].map(trust_announcement)
+    );
 }
 
 #[test]

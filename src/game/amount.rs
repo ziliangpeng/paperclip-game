@@ -9,7 +9,7 @@ use std::fmt;
 use std::ops::{Add, Sub};
 
 const FRACTION_DIGITS: usize = 18;
-const MAX_CANONICAL_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_CANONICAL_BYTES: usize = 16 * 1024;
 pub const MAX_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
 
 /// An exact signed value represented as `mantissa * 10^-18`.

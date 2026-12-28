@@ -2,9 +2,13 @@
 """Real Chrome/HTTP/SSE/SQLite evidence for #43-A Trust and allocation."""
 from __future__ import annotations
 
-from decimal import Decimal
+from contextlib import closing
+from decimal import Decimal, localcontext
+from hashlib import sha256
 import json
+import os
 from pathlib import Path
+import sqlite3
 import sys
 import time
 from typing import Any
@@ -15,13 +19,202 @@ import check_api_process as api  # noqa: E402
 import check_persistence_process as stored  # noqa: E402
 
 
+RESOURCE_FIELDS = {
+    "lifetime_clips": "lifetime",
+    "wire": "wire",
+    "trust": "trust",
+    "processors": "processors",
+    "memory": "memory",
+    "available_trust": "availableTrust",
+    "next_trust_target": "nextTrustTarget",
+    "standard_ops": "standardOps",
+    "temporary_ops": "temporaryOps",
+    "standard_ops_capacity": "standardOpsCapacity",
+    "console_messages": "consoleMessages",
+}
+UNLOCKED = {"computing_hidden": False, "projects_hidden": False}
+
+
+def resources_match(dom: dict[str, Any], game: dict[str, Any]) -> bool:
+    return (dom.get("viewState") == "ready" and not dom["computingHidden"] and
+            all(dom[field] == game[key] for key, field in RESOURCE_FIELDS.items()))
+
+
+def assert_resources(game: dict[str, Any], expected: dict[str, Any]) -> None:
+    for field in RESOURCE_FIELDS:
+        assert game[field] == expected[field], field
+
+
+def restart_backend(binary: Path, case: dict[str, Any], label: str) -> api.Process:
+    with ((case["temporary"] / f"{label}.stdout").open("wb") as out,
+          (case["temporary"] / f"{label}.stderr").open("wb") as err):
+        replacement = api.start_ready(binary, case["backendArguments"], case["port"],
+                                      case["temporary"], out, err)
+    case["backendOwner"] = replacement
+    case["backendProcess"] = replacement.process
+    return replacement
+
+
+def close_page(browser: Any, page: Any, target: str) -> None:
+    assert browser.browser_connection.call("Target.closeTarget", {"targetId": target})["success"]
+    browser.pages.remove(page)
+    page.close()
+
+
+def seed_large_checkpoint(database: Path, target_index: int, predecessor: int, target: int) -> None:
+    # Edit only this case's stopped, server-created V4 row. This is valid retained
+    # state, not a claim that current fresh gameplay can produce so many clips.
+    with closing(sqlite3.connect(database)) as connection, connection:
+        row = connection.execute(
+            "SELECT payload, checksum FROM game_snapshot WHERE slot = 'default'"
+        ).fetchone()
+        assert row is not None and sha256(row[0].encode()).hexdigest() == row[1]
+        snapshot = api.checked_json(row[0].encode())
+        prior = str(target - 1)
+        snapshot["pro"].update(
+            lifetime_clips=prior, unused_clips=prior, unsold_clips="0", clips_sold=prior,
+            wire="1", trust=str(target_index - 2), next_trust_target=str(target),
+            trust_target_predecessor=str(predecessor), standard_ops="1.25",
+            temporary_ops="0.000000000000000001",
+        )
+        payload = json.dumps(snapshot, separators=(",", ":"))
+        connection.execute(
+            "UPDATE game_snapshot SET payload = ?, checksum = ? WHERE slot = 'default'",
+            (payload, sha256(payload.encode()).hexdigest()),
+        )
+        assert connection.total_changes == 1
+
+
+def large_get(agent: api.Client) -> tuple[dict[str, Any], int]:
+    status, raw = agent.get()
+    assert status == 200 and len(raw) > 16 * 1024, (status, len(raw))
+    view = api.checked_json(raw)
+    api.assert_view_schema(view, availability_values=UNLOCKED)
+    return view, len(raw)
+
+
+def run_large_award(m1: Any, unlock: Any, binary: Path, case: dict[str, Any],
+                    target_index: int, predecessor: int, target: int) -> dict[str, Any]:
+    browser, state = case["browser"], case["state"]
+    seed_large_checkpoint(case["database"], target_index, predecessor, target)
+    pre_saved = stored.read_snapshot(case["database"], availability_values=UNLOCKED)["pro"]
+    backend = restart_backend(binary, case, "large-before-award")
+    message = f"Trust target {target} reached: +1 Trust; Processor/Memory capacity increased."
+    with closing(api.Client(case["port"])) as agent:
+        before, before_bytes = large_get(agent)
+        prior_game = before["game"]
+        assert prior_game["lifetime_clips"] == str(target - 1) and prior_game["wire"] == "1"
+        assert prior_game["next_trust_target"] == str(target)
+        assert prior_game["trust"] == str(target_index - 2)
+        assert (prior_game["processors"], prior_game["memory"], prior_game["available_trust"]) == (
+            "2", "2", str(target_index - 6),
+        )
+        assert prior_game["console_messages"] == pre_saved["console_messages"]
+        for field in ("processors", "memory", "standard_ops", "temporary_ops"):
+            assert prior_game[field] == pre_saved[field], field
+
+        # Render a real oversized SSE baseline with the actual browser GET
+        # still withheld. Release that unmodified pre-award GET before making.
+        state.hold_next_get = True
+        state.get_captured.clear()
+        state.get_release.clear()
+        try:
+            page, _, page_target = browser.new_page("/")
+            assert state.get_captured.wait(8), "real large browser GET captured"
+            baseline_dom = unlock.wait_dom(m1, page, lambda value: resources_match(value, prior_game),
+                                           "large real SSE baseline without GET")
+            assert baseline_dom["runId"] == before["run_id"]
+            assert state.get_record is not None and not state.get_record["delivered"]
+        finally:
+            state.get_release.set()
+
+        with closing(api.SseClient(case["port"])) as stream:
+            initial = stream.read_event()
+            assert initial is not None and initial["run_id"] == before["run_id"]
+            assert_resources(initial["game"], prior_game)
+            receipt = unlock.native_make(m1, page, state)["response_body"]
+            frame = stream.next_revision(receipt["revision"])
+        assert frame["run_id"] == before["run_id"]
+        expected = {
+            **prior_game, "wire": "0", "lifetime_clips": str(target),
+            "trust": str(target_index - 1),
+            "available_trust": str(target_index - 5),
+            "next_trust_target": str(target + predecessor),
+            "console_messages": prior_game["console_messages"][1:] + [message],
+        }
+        assert_resources(frame["game"], expected)
+        assert frame["game"]["console_messages"].count(message) == 1
+        applied_dom = unlock.wait_dom(m1, page, lambda value:
+            resources_match(value, expected) and int(value["revision"]) >= receipt["revision"],
+            "large exact Trust announcement through native SSE")
+        assert applied_dom["runId"] == frame["run_id"]
+        assert applied_dom["headlineTooltip"] == str(target)
+        after, after_bytes = large_get(agent)
+        assert after["run_id"] == before["run_id"] and after["revision"] >= receipt["revision"]
+        assert_resources(after["game"], expected)
+        close_page(browser, page, page_target)
+    backend.stop()
+    saved = stored.read_snapshot(case["database"], availability_values=UNLOCKED)
+    assert saved["revision"] >= receipt["revision"]
+    for field in set(RESOURCE_FIELDS) & saved["pro"].keys():
+        assert saved["pro"][field] == expected[field], field
+    assert saved["pro"]["trust_target_predecessor"] == str(target)
+    assert saved["pro"]["creativity_speed"] == pre_saved["creativity_speed"]
+
+    replacement = restart_backend(binary, case, "large-after-award")
+    with closing(api.Client(case["port"])) as agent:
+        recovered, recovered_bytes = large_get(agent)
+        assert recovered["run_id"] != frame["run_id"] and recovered["revision"] >= saved["revision"]
+        assert_resources(recovered["game"], expected)
+        with closing(api.SseClient(case["port"], f"{frame['run_id']}:{frame['revision']}")) as stream:
+            reconnected = stream.read_event()
+            assert reconnected is not None and reconnected["run_id"] == recovered["run_id"]
+            assert_resources(reconnected["game"], expected)
+
+        # No stream headers or frames have been forwarded to this page. Its
+        # ready post-restart DOM must come from the real oversized app GET.
+        state.hold_first_stream = True
+        state.first_stream_captured.clear()
+        state.first_stream_release.clear()
+        try:
+            page, _, page_target = browser.new_page("/")
+            assert state.first_stream_captured.wait(8), "real recovery SSE request captured"
+            recovered_dom = unlock.wait_dom(m1, page, lambda value:
+                resources_match(value, expected) and value["runId"] == recovered["run_id"],
+                "large exact award recovered by the browser's GET alone")
+            assert recovered_dom["headlineTooltip"] == str(target)
+        finally:
+            state.first_stream_release.set()
+        unlock.public(agent, "raise_price", "large-award-post-recovery-continuation")
+        continued, _ = large_get(agent)
+        assert continued["run_id"] == recovered["run_id"]
+        assert_resources(continued["game"], expected)
+        close_page(browser, page, page_target)
+    replacement.stop()
+    final = stored.read_snapshot(case["database"], availability_values=UNLOCKED)["pro"]
+    for field in ("console_messages", "next_trust_target", "trust_target_predecessor",
+                  "creativity_speed", "standard_ops", "temporary_ops"):
+        assert final[field] == saved["pro"][field], field
+    return {
+        "fixture": "owned-checksummed-v4-sqlite", "targetDigits": len(str(target)),
+        "exactAnnouncementSha256": sha256(message.encode()).hexdigest(),
+        "getBytes": [before_bytes, after_bytes, recovered_bytes],
+        "awardRevision": receipt["revision"], "sseRevision": frame["revision"],
+        "domRevision": applied_dom["revision"], "recoveredGetDomRevision": recovered_dom["revision"],
+        "savedRevision": saved["revision"], "reconnectedSseRevision": reconnected["revision"],
+        "sseOnlyBaseline": True, "getOnlyRecovery": True, "sameOpsAfterRestart": True,
+        "duplicateAnnouncements": 0,
+    }
+
+
 def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
     from browser_m2_c01 import load_m1_harness
     import browser_m2_c01 as unlock
 
     m1 = load_m1_harness()
     with m1.isolated_r2_browser(binary, executable, version, "m2-c01-award") as case:
-        page, _, _ = case["browser"].new_page("/")
+        browser = case["browser"]
+        page, context, target = browser.new_page("/")
         state = case["state"]
         agent: api.Client = case["client"]
         started = time.monotonic()
@@ -65,19 +258,81 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
                                        not value["computingHidden"] and value["availableTrust"] == "0",
                                        "actual native 2000 unlock before first Trust award")
 
-        def native_allocate(kind: str, button_id: str, key: str) -> dict[str, Any]:
-            count = len(state.command_records)
-            page.call("Page.bringToFront")
-            page.evaluate(f"document.getElementById('{button_id}').focus()")
-            page.press(key)
-            record = m1.wait_commands(state, count + 1)[-1]
-            m1.exact_command(record, kind)
-            m1.wait_for(lambda: record.get("response_body"), lambda value: isinstance(value, dict),
-                        f"native #43-A {kind} response")
-            assert record["forwarded"] == 1 and record["response_status"] == 200, record
-            assert record["response_body"]["status"] == "applied"
-            assert set(record["json"]) == {"command_id", "type", "arguments"}
-            assert record["json"]["arguments"] == {}
+        allocation_evidence = []
+
+        def native_allocate(kind: str, button_id: str, key: str, label: str,
+                            changes: dict[str, str], benefit: str) -> dict[str, Any]:
+            before = unlock.current(agent)
+            baseline = before["game"]
+            for tab in (page, observer):
+                ready = unlock.wait_dom(m1, tab, lambda value: resources_match(value, baseline),
+                                        f"both allocation contexts ready before {kind}")
+                assert ready["runId"] == before["run_id"]
+
+            def control(value: dict[str, Any]) -> dict[str, Any]:
+                return next(button for button in value["controls"] if button["id"] == button_id)
+
+            with closing(api.SseClient(case["port"])) as stream:
+                initial = stream.read_event()
+                assert initial is not None
+                assert_resources(initial["game"], baseline)
+                state.command_release.clear()
+                state.hold_commands = True
+                try:
+                    count = len(state.command_records)
+                    page.call("Page.bringToFront")
+                    page.evaluate(f"document.getElementById('{button_id}').focus()")
+                    page.press(key)
+                    record = m1.wait_commands(state, count + 1)[-1]
+                    m1.exact_command(record, kind)
+                    pending = unlock.wait_dom(m1, page, lambda value:
+                        "pending" in value["status"].lower() and control(value)["ariaDisabled"] == "true",
+                        f"visible held {kind} pending")
+                    assert pending["focus"] == button_id and not control(pending)["disabled"]
+                    assert resources_match(pending, baseline)
+                    assert pending["status"] == f"{label} is pending. The page has not changed any resources."
+                    assert page.evaluate(
+                        f"document.getElementById('{button_id}').closest('form').getAttribute('aria-busy')"
+                    ) == "true"
+                    page.press(key, repeat_too=True)
+                    m1.settle_dom(page)
+                    assert len(state.command_records) == count + 1 and record["forwarded"] == 0
+                    assert resources_match(m1.dom_state(page), baseline)
+                    peer = m1.dom_state(observer)
+                    assert resources_match(peer, baseline) and control(peer)["ariaDisabled"] == "false"
+                    assert_resources(unlock.current(agent)["game"], baseline)
+                finally:
+                    state.hold_commands = False
+                    state.command_release.set()
+
+                m1.wait_for(lambda: record, lambda value: value["forwarded"] == 1,
+                            f"native released {kind} response")
+                assert record["response_status"] == 200, record
+                assert record["response_body"]["status"] == "applied"
+                revision = record["response_body"]["revision"]
+                frame = stream.next_revision(revision)
+            expected = {
+                **baseline, **changes, "available_trust": "0",
+                "console_messages": baseline["console_messages"][1:] + [benefit],
+            }
+            assert frame["run_id"] == before["run_id"]
+            assert_resources(frame["game"], expected)
+            assert_resources(unlock.current(agent)["game"], expected)
+            dom_revisions = []
+            for tab in (page, observer):
+                applied = unlock.wait_dom(m1, tab, lambda value: resources_match(value, expected) and
+                    int(value["revision"]) >= revision and control(value)["ariaDisabled"] == "false" and
+                    (tab is observer or value["status"].startswith(f"Server applied {label} at revision {revision}.")),
+                    f"real {kind} broadcast and benefit in both contexts")
+                assert applied["runId"] == frame["run_id"]
+                dom_revisions.append(applied["revision"])
+            allocation_evidence.append({
+                "type": kind, "awaitedWithoutMutation": True, "duplicateActivations": 0,
+                "commandRevision": revision, "sseRevision": frame["revision"], "domRevisions": dom_revisions,
+                "processors": expected["processors"], "memory": expected["memory"],
+                "availableTrust": expected["available_trust"],
+                "standardOpsCapacity": expected["standard_ops_capacity"], "benefit": benefit,
+            })
             return record
 
         def cross(target: int, successor: int, trust: str, processors: str, memory: str) -> dict[str, Any]:
@@ -130,7 +385,12 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
                     "message": message, "sse": frame, "dom": dom, "target": target}
 
         first = cross(3000, 5000, "3", "1", "1")
-        p_record = native_allocate("add_processor", "add-processor", "Enter")
+        observer, observer_context, observer_target = browser.new_page("/")
+        assert context != observer_context, "independent anonymous allocation contexts"
+        p_record = native_allocate(
+            "add_processor", "add-processor", "Enter", "Add Processor", {"processors": "2"},
+            "Processor added: standard Ops rate +10/s; Creativity speed recomputed.",
+        )
         after_p = unlock.wait_current(m1, agent, lambda view:
             view["game"]["processors"] == "2" and view["game"]["memory"] == "1",
             "native actual Processor purchase")
@@ -163,7 +423,10 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
         crossing_sse = second["sse"]
         expected_announcement = second["message"]
         dom_crossing = second["dom"]
-        m_record = native_allocate("add_memory", "add-memory", "Space")
+        m_record = native_allocate(
+            "add_memory", "add-memory", "Space", "Add Memory", {"memory": "2", "standard_ops_capacity": "2000"},
+            "Memory added, max operations increased.",
+        )
         after_m = unlock.wait_current(m1, agent, lambda view: view["game"]["memory"] == "2",
                                      "native actual Memory purchase")
         assert (after_m["game"]["trust"], after_m["game"]["processors"],
@@ -191,13 +454,8 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
         assert pro["standard_ops"] == pro["temporary_ops"] == "0"
         assert pro["lifetime_clips"] == "5000"
         assert pro["console_messages"].count(expected_announcement) == 1
-        new_out = (case["temporary"] / "award-restart.stdout").open("wb")
-        new_err = (case["temporary"] / "award-restart.stderr").open("wb")
-        with new_out, new_err:
-            replacement = api.start_ready(binary, case["backendArguments"], case["port"],
-                                          case["temporary"], new_out, new_err)
-        case["backendOwner"] = replacement
-        case["backendProcess"] = replacement.process
+        close_page(browser, observer, observer_target)
+        replacement = restart_backend(binary, case, "award-restart")
         agent = api.Client(case["port"])
         recovered = unlock.current(agent)
         assert recovered["run_id"] != crossing_sse["run_id"]
@@ -223,6 +481,19 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
         assert final_saved["pro"]["creativity_speed"] == pro["creativity_speed"]
         assert final_saved["pro"]["standard_ops"] == final_saved["pro"]["temporary_ops"] == "0"
         assert final_saved["pro"]["console_messages"].count(expected_announcement) == 1
+        close_page(browser, page, target)
+
+        # A real 1000*F_n cursor. Four 4183-digit View amounts exceed the old
+        # 16 KiB GET limit well below the per-Amount decoder boundary.
+        target_index = 20_000
+        predecessor, large_target = 0, 1_000
+        for _ in range(target_index - 1):
+            predecessor, large_target = large_target, predecessor + large_target
+        assert len(str(large_target)) == 4183
+        # Shared schema assertions sum the sales ledgers using Decimal.
+        with localcontext() as exact_ledgers:
+            exact_ledgers.prec = len(str(large_target)) + 18
+            large = run_large_award(m1, unlock, binary, case, target_index, predecessor, large_target)
         result = {
             "status": "pass", "publicStateInjection": False,
             "freshLocked": {"native": locked_dom["computingHidden"], "capacity": "1000"},
@@ -233,6 +504,7 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
                 {"type": m_record["json"]["type"], "request": m_record["json"], "response": m_record["response_body"],
                  "processors": "2", "memory": "2", "availableTrust": "0", "standardOpsCapacity": "2000"},
             ],
+            "allocationPending": allocation_evidence, "largeAward": large,
             "sameProcessReplay": True, "conflictingRetryRejected": True, "capacityRejection": full,
             "trustCrossing": {"lifetime": "5000", "trust": "4", "next": "8000",
                                "announcement": expected_announcement, "sseRevision": crossing_sse["revision"],
@@ -242,5 +514,14 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
                         "next": "8000", "predecessor": "5000", "offlineOps": "0", "secondAward": False},
             "durationSeconds": round(time.monotonic() - started, 3),
         }
+    assert (case["chromeExit"], case["backendExit"]) == (0, 0)
+    evidence = {
+        "status": "pass", "ciCheckoutSha": os.environ.get("GITHUB_SHA"), "browser": version,
+        "scope": "ENG-TRUST-OPS-CREATIVITY — allocation/speed/allocation-state slice only",
+        "playedTargets": [first["target"], second["target"]],
+        "allocationPending": allocation_evidence, "largeAward": large,
+        "chromeExit": case["chromeExit"], "backendExit": case["backendExit"],
+    }
+    print("NATIVE_M2_C01_AWARD_EVIDENCE=" + json.dumps(evidence, separators=(",", ":")), flush=True)
     return {**result, "browser": version, "realBackend": True,
             "chromeExit": case["chromeExit"], "backendExit": case["backendExit"]}

@@ -48,6 +48,27 @@ const INTEGRAL_FIELDS = [
 ];
 const AMOUNT_PATTERN = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]{0,17}[1-9])?$/;
 const MAX_AMOUNT_CHARACTERS = 1_048_576;
+const MAX_TRUST_TARGET_DIGITS = 16 * 1024;
+const TRUST_TARGET_PREFIX = "Trust target ";
+const TRUST_TARGET_SUFFIX = " reached: +1 Trust; Processor/Memory capacity increased.";
+const CONSOLE_LINE_COUNT = 5;
+
+// Honor the same field bounds as the SSE decoder. Amounts are ASCII digits,
+// sign and decimal point. A printable log byte can take two JSON bytes, and
+// a run_id code unit at most six. 4 KiB also covers every fixed key, counter,
+// quote, bracket, separator and boolean in an authoritative compact View.
+const MAX_CONSOLE_LINE = MAX_TRUST_TARGET_DIGITS + TRUST_TARGET_PREFIX.length + TRUST_TARGET_SUFFIX.length;
+export const MAX_VIEW_RESPONSE_BYTES = AMOUNT_FIELDS.length * MAX_AMOUNT_CHARACTERS +
+  2 * CONSOLE_LINE_COUNT * MAX_CONSOLE_LINE + 4 * 1024;
+
+function validConsoleMessage(message) {
+  if (typeof message !== "string") return false;
+  if (message.length <= 256) return /^[\x20-\x7e]*$/.test(message);
+  if (message.length > MAX_CONSOLE_LINE || !message.startsWith(TRUST_TARGET_PREFIX) ||
+      !message.endsWith(TRUST_TARGET_SUFFIX)) return false;
+  const target = message.slice(TRUST_TARGET_PREFIX.length, -TRUST_TARGET_SUFFIX.length);
+  return /^[1-9][0-9]*$/.test(target);
+}
 
 function hasExactFields(value, fields) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
@@ -79,9 +100,8 @@ export function assertCompleteGameView(view) {
   for (const field of BOOLEAN_FIELDS) {
     if (typeof view.game[field] !== "boolean") throw new TypeError("invalid GameView flag");
   }
-  if (!Array.isArray(view.game.console_messages) || view.game.console_messages.length !== 5 ||
-      view.game.console_messages.some((message) => typeof message !== "string" ||
-        message.length > 256 || !/^[\x20-\x7e]*$/.test(message))) {
+  if (!Array.isArray(view.game.console_messages) || view.game.console_messages.length !== CONSOLE_LINE_COUNT ||
+      !view.game.console_messages.every(validConsoleMessage)) {
     throw new TypeError("invalid five-line console history");
   }
   return view;

@@ -1233,6 +1233,143 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_production_tick_crosses_two_trust_targets_before_queued_allocation() {
+        use crate::game::amount::IntegralAmount;
+        use crate::game::clock::UPDATE_QUANTUM;
+        use crate::persistence::{RuntimePersistence, SnapshotStore};
+        use crate::snapshot::Snapshot;
+
+        let mut state = GameState::fresh(GameRng::from_test_seed([43_u8; 32]));
+        let before_crossing = NonNegativeAmount::from_i128(2_999).unwrap();
+        state.pro.lifetime_clips = before_crossing.clone();
+        state.pro.unsold_clips = before_crossing.clone();
+        state.pro.unused_clips = before_crossing;
+        state.pro.computing_hidden = false;
+        state.pro.projects_hidden = false;
+        state.pro.auto_clipper_revealed = true;
+        // 200100 producers request 2001 clips in one 10 ms tick and use all Wire.
+        state.pro.auto_clippers = IntegralAmount::from_i128(200_100);
+        state.pro.wire = NonNegativeAmount::from_i128(2_001).unwrap();
+        state.pro.standard_ops = NonNegativeAmount::from_i128(17).unwrap();
+        state.pro.temporary_ops = Amount::parse("0.5").unwrap().nonnegative().unwrap();
+        let initial_pro = state.pro.clone();
+
+        let database = RuntimeDatabase::new("trust-multi-crossing");
+        let initial = Snapshot::capture(&state, 0).unwrap();
+        let (store, stored) = SnapshotStore::open_or_initialize(&database.0, &initial).unwrap();
+        let (runtime, handle, clock) = test_runtime_with_state(state);
+        let persistence =
+            RuntimePersistence::start(&handle, store, 0, stored.capture_sequence).unwrap();
+
+        let full = Err(CommandRejection::Economy(EconomyError::TrustCapacityFull));
+        let rejected_intent = Command::add_processor(CommandId::new(43_100).unwrap());
+        let rejected = handle.execute(rejected_intent.clone()).await.unwrap();
+        assert_eq!(rejected.result, full);
+        assert_eq!(rejected.revision, 0);
+        assert_eq!(handle.view().game.pro, initial_pro);
+
+        // This test uses the current-thread executor. Queue the intent and make
+        // the tick due without yielding; the production tick must execute first.
+        let processor = Command::add_processor(CommandId::new(43_101).unwrap());
+        let pending = handle.try_submit(processor.clone()).unwrap();
+        clock.advance(UPDATE_QUANTUM);
+        let accepted = pending.wait().await.unwrap();
+        assert_eq!(accepted.result, Ok(()));
+        assert_eq!(accepted.revision, 2, "one tick, then one allocation");
+        let crossed = wait_for(&handle, |view| view.revision == accepted.revision).await;
+        assert_eq!(crossed.game.clock.update_count(), 1);
+        assert_eq!(crossed.process.lag_batches, 1);
+        assert_eq!(crossed.game.pro.wire, NonNegativeAmount::zero());
+        for ledger in [
+            &crossed.game.pro.lifetime_clips,
+            &crossed.game.pro.unsold_clips,
+            &crossed.game.pro.unused_clips,
+        ] {
+            assert_eq!(ledger.to_string(), "5000");
+        }
+        assert_eq!(crossed.game.pro.trust.to_string(), "4");
+        assert_eq!(crossed.game.pro.trust_target_predecessor.to_string(), "5000");
+        assert_eq!(crossed.game.pro.next_trust_target.to_string(), "8000");
+        assert_eq!(crossed.game.pro.processors.to_string(), "2");
+        assert_eq!(crossed.game.pro.memory.to_string(), "1");
+        assert_eq!(crossed.game.pro.available_trust_capacity().to_string(), "1");
+        assert_eq!(
+            crossed.game.pro.console_messages,
+            [
+                "",
+                "",
+                "Trust target 3000 reached: +1 Trust; Processor/Memory capacity increased.",
+                "Trust target 5000 reached: +1 Trust; Processor/Memory capacity increased.",
+                "Processor added: standard Ops rate +10/s; Creativity speed recomputed.",
+            ]
+            .map(str::to_owned)
+        );
+        assert_eq!(handle.execute(rejected_intent).await.unwrap(), rejected);
+        assert_eq!(handle.view().game.pro, crossed.game.pro);
+
+        let memory = Command::add_memory(CommandId::new(43_102).unwrap());
+        let added = handle.execute(memory).await.unwrap();
+        assert_eq!(added.result, Ok(()));
+        assert_eq!(added.revision, 3);
+        let filled = wait_for(&handle, |view| view.revision == added.revision).await;
+        assert_eq!(filled.game.pro.available_trust_capacity().to_string(), "0");
+        assert_eq!(filled.game.pro.memory.to_string(), "2");
+        assert_eq!(filled.game.pro.trust, crossed.game.pro.trust);
+        assert_eq!(
+            filled.game.pro.creativity_speed,
+            crossed.game.pro.creativity_speed
+        );
+        assert_eq!(
+            filled.game.pro.console_messages[..4],
+            crossed.game.pro.console_messages[1..]
+        );
+        assert_eq!(
+            filled.game.pro.console_messages[4],
+            "Memory added, max operations increased."
+        );
+        assert_eq!(handle.execute(processor).await.unwrap(), accepted);
+        let extra = Command::add_memory(CommandId::new(43_103).unwrap());
+        let after_full = handle.execute(extra.clone()).await.unwrap();
+        assert_eq!(after_full.result, full);
+        assert_eq!(after_full.revision, 3);
+
+        clock.advance(UPDATE_QUANTUM);
+        let repeated = wait_for(&handle, |view| view.game.clock.update_count() == 2).await;
+        assert_eq!(repeated.revision, 4);
+        assert_eq!(repeated.process.applied_commands, 2);
+        assert_eq!(repeated.process.rejected_commands, 2);
+        assert_eq!(repeated.process.retry_hits, 2);
+        assert_eq!(repeated.game.pro, filled.game.pro);
+        assert_eq!(repeated.game.pro.standard_ops, initial_pro.standard_ops);
+        assert_eq!(repeated.game.pro.temporary_ops, initial_pro.temporary_ops);
+        runtime.shutdown().await.unwrap();
+        let saved = persistence.shutdown(repeated.clone()).await.unwrap();
+        assert_eq!(saved.last_committed_revision, Some(repeated.revision));
+
+        let (revision, _, recovered) = restore_database(&database.0);
+        assert_eq!(revision, repeated.revision);
+        assert_eq!(recovered.pro, repeated.game.pro);
+        assert_eq!(recovered.clock, repeated.game.clock);
+        let resume_clock = Arc::new(FakeClock::new());
+        let resumed =
+            GameRuntime::start_with_clock_at_revision(resume_clock.clone(), recovered, revision)
+                .unwrap();
+        let resumed_handle = resumed.handle();
+        assert_eq!(resumed_handle.view().game.pro, repeated.game.pro);
+
+        resume_clock.advance(UPDATE_QUANTUM);
+        let continued = wait_for(&resumed_handle, |view| view.game.clock.update_count() == 3).await;
+        assert_eq!(continued.revision, revision + 1);
+        assert_eq!(continued.game.pro, repeated.game.pro);
+        // A new runtime evaluates current capacity, not a process-local retry record.
+        let after_restore = resumed_handle.execute(extra).await.unwrap();
+        assert_eq!(after_restore.result, full);
+        assert_eq!(after_restore.revision, continued.revision);
+        assert_eq!(resumed_handle.view().game.pro, repeated.game.pro);
+        resumed.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn concurrent_legal_commands_and_final_stock_contention_are_serial() {
         let (runtime, handle, _clock) = test_runtime_with_wire("2");
         let (a, b) = tokio::join!(handle.execute(command(1)), handle.execute(command(2)));

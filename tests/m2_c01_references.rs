@@ -8,8 +8,18 @@ use sha2::{Digest, Sha256};
 
 const REFERENCE_SHA256: &str = "d969e73bbf934df2a02bf31e84ee950ab0d921599fa70c8959ed5be2c53cd25b";
 const REFERENCE_BYTES: &[u8] = include_bytes!("data/m2-c01-evaluator/references.json");
-const GENERATOR_BYTES: &[u8] = include_bytes!("generate_m2_c01_references.py");
-const EVALUATOR_BYTES: &[u8] = include_bytes!("../src/game/evaluator.rs");
+// These producer hashes belong to the immutable historical observation. The
+// Linux evidence step hashes the current generator and evaluator, then replays
+// this table and compares every historical native row to the current sweep.
+const HISTORICAL_GENERATOR_SHA256: &str =
+    "c7655284c2423da31db6b88c01b1764235b6ae1c36fcbabad5c0b4595349abc6";
+const HISTORICAL_EVALUATOR_SHA256: &str =
+    "19820f59e060901d4f782279febaa1f7a582a7fe4a23bf8950d8155438adafc7";
+const HISTORICAL_GENERATION_SHA256: &str =
+    "c2b0e21509e543d337214c9e8911e345ef2b65170e47f9b333135d486c881f9c";
+const HISTORICAL_INDEX_SHA256: &str =
+    "531a82baf17ae94d93f375170d8f9f66ce0998f66c38f5409bbf5c9ca1405110";
+const INDEX_BYTES: &[u8] = include_bytes!("data/m2-c01-evaluator/sweep.index.json");
 const REQUEST_BYTES: &[u8] = include_bytes!("data/m2-c01-evaluator/sweep.requests");
 const NATIVE_BYTES: &[u8] = include_bytes!("data/m2-c01-evaluator/sweep.native");
 const GENERATION_BYTES: &[u8] = include_bytes!("data/m2-c01-evaluator/generation.json");
@@ -117,19 +127,15 @@ fn generated_native_and_high_precision_processor_references_replay_on_every_host
         table.relative_error_budget,
         "3.552713678800500929355621338E-15"
     );
-    assert_eq!(
-        table.provenance.generator_sha256,
-        hexdigest(GENERATOR_BYTES)
-    );
-    assert_eq!(
-        table.provenance.evaluator_sha256,
-        hexdigest(EVALUATOR_BYTES)
-    );
+    assert_eq!(table.provenance.generator_sha256, HISTORICAL_GENERATOR_SHA256);
+    assert_eq!(table.provenance.evaluator_sha256, HISTORICAL_EVALUATOR_SHA256);
     assert_eq!(table.provenance.requests_sha256, hexdigest(REQUEST_BYTES));
     assert_eq!(
         table.provenance.native_sweep_sha256,
         hexdigest(NATIVE_BYTES)
     );
+    assert_eq!(hexdigest(GENERATION_BYTES), HISTORICAL_GENERATION_SHA256);
+    assert_eq!(hexdigest(INDEX_BYTES), HISTORICAL_INDEX_SHA256);
     assert_eq!(generation["references_sha256"], REFERENCE_SHA256);
     assert!(
         table

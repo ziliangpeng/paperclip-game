@@ -6,7 +6,7 @@
 
 use crate::game::amount::{Amount, IntegralAmount, NonNegativeAmount, SafeU64};
 use crate::game::clock::ClockState;
-use crate::game::economy::refresh_demand;
+use crate::game::economy::{refresh_demand, valid_console_message};
 use crate::game::evaluator::DECISION_LIMIT;
 use crate::game::rng::{GameRng, RngStateError};
 use crate::game::state::{GameState, ProState};
@@ -576,9 +576,10 @@ fn validate_current_pro(state: &ProState) -> Result<(), SnapshotError> {
         return Err(SnapshotError::DomainViolation);
     }
     if state.auto_clipper_cost < Amount::from_i128(5)
-        || state.console_messages.iter().any(|message| {
-            message.len() > 256 || !message.is_ascii() || message.chars().any(char::is_control)
-        })
+        || state
+            .console_messages
+            .iter()
+            .any(|message| !valid_console_message(message))
     {
         return Err(SnapshotError::DomainViolation);
     }
