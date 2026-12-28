@@ -1,11 +1,14 @@
 //! Pure public projection of an immutable runtime snapshot.
 
-use crate::game::amount::{Amount, IntegralAmount, NonNegativeAmount, SafeU64};
+use crate::game::amount::{
+    Amount, FRACTION_DIGITS, IntegralAmount, MAX_CANONICAL_BYTES, NonNegativeAmount, SafeU64,
+};
 use crate::game::clock::ClockState;
 use crate::game::state::ProState;
 use crate::health::{HealthSnapshot, PersistenceFailure, PersistencePhase};
 use crate::runtime::RuntimeView;
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::error::Error;
 use std::fmt;
 
@@ -74,6 +77,8 @@ pub struct ProductionView {
     pub memory: IntegralAmount,
     pub standard_ops: NonNegativeAmount,
     pub temporary_ops: NonNegativeAmount,
+    #[serde(deserialize_with = "deserialize_combined_ops")]
+    pub combined_ops: NonNegativeAmount,
     pub standard_ops_capacity: NonNegativeAmount,
     pub computing_hidden: bool,
     pub projects_hidden: bool,
@@ -82,6 +87,20 @@ pub struct ProductionView {
     pub auto_clipper_cost: Amount,
     pub auto_clipper_rate: NonNegativeAmount,
     pub console_messages: [String; 5],
+}
+
+fn deserialize_combined_ops<'de, D>(deserializer: D) -> Result<NonNegativeAmount, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    // The sum of two decodable pools can gain a carry digit and can retain
+    // the decimal point and all fractional digits from the other pool.
+    const MAX_COMBINED_OPS_BYTES: usize = MAX_CANONICAL_BYTES + 1 + 1 + FRACTION_DIGITS;
+    let text = String::deserialize(deserializer)?;
+    Amount::parse_with_byte_limit(&text, MAX_COMBINED_OPS_BYTES)
+        .map_err(D::Error::custom)?
+        .nonnegative()
+        .map_err(D::Error::custom)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -180,6 +199,7 @@ impl TryFrom<&ProState> for ProductionView {
             memory: state.memory.clone(),
             standard_ops: state.standard_ops.clone(),
             temporary_ops: state.temporary_ops.clone(),
+            combined_ops: state.standard_ops.add_exact(&state.temporary_ops),
             standard_ops_capacity: state.standard_ops_capacity().ok_or(ViewLimitError)?,
             computing_hidden: state.computing_hidden,
             projects_hidden: state.projects_hidden,

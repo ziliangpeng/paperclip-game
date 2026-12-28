@@ -69,7 +69,7 @@ impl ProState {
         }
     }
 
-    /// Standard Operations capacity is Memory * 1000, without an Ops generation rule.
+    /// Maximum standard Operations is Memory * 1000.
     pub fn standard_ops_capacity(&self) -> Option<NonNegativeAmount> {
         Amount::from_i128(1_000)
             .multiply_integer(&Self::integral_mantissa(&self.memory))

@@ -1,8 +1,9 @@
 use paperclip_game::api::{GameView, serve};
-use paperclip_game::game::amount::Amount;
+use paperclip_game::game::amount::{Amount, IntegralAmount, NonNegativeAmount};
 use paperclip_game::game::state::GameState;
 use paperclip_game::health::PersistenceHealth;
 use paperclip_game::runtime::{GameRuntime, ProcessStatus, RuntimeHandle, RuntimeView};
+use paperclip_game::snapshot::Snapshot;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Write};
@@ -724,6 +725,10 @@ fn computational_unlock_sse_get_and_reconnect_share_one_authoritative_transition
     assert_event(&initial);
     assert_eq!(initial.view.game.lifetime_clips.to_string(), "1999");
     assert!(initial.view.game.computing_hidden && initial.view.game.projects_hidden);
+    assert_eq!(initial.raw["game"]["standard_ops"], "0");
+    assert_eq!(initial.raw["game"]["temporary_ops"], "0");
+    assert_eq!(initial.raw["game"]["combined_ops"], "0");
+    assert_eq!(initial.raw["game"]["standard_ops_capacity"], "1000");
 
     let (status, crossing_revision) = command_receipt(server.address, "m2-c01-sse-crossing");
     assert_eq!(status, 200);
@@ -735,6 +740,17 @@ fn computational_unlock_sse_get_and_reconnect_share_one_authoritative_transition
     assert_eq!(crossing.view.game.trust.to_string(), "2");
     assert_eq!(crossing.view.game.processors.to_string(), "1");
     assert_eq!(crossing.view.game.memory.to_string(), "1");
+    let unlock_update = crossing_revision - 1;
+    let assert_ops = |view: &GameView| {
+        let updates = (view.clock.update_count.get() - unlock_update).min(10_000);
+        let ticks = Amount::from_i128(i128::from(updates));
+        let standard = Amount::from_mantissa(ticks.mantissa() / 10u8);
+        assert_eq!(view.game.standard_ops.amount(), &standard);
+        assert_eq!(view.game.temporary_ops.to_string(), "0");
+        assert_eq!(view.game.combined_ops, view.game.standard_ops);
+        assert_eq!(view.game.standard_ops_capacity.to_string(), "1000");
+    };
+    assert_ops(&crossing.view);
     assert_eq!(
         crossing
             .view
@@ -763,6 +779,8 @@ fn computational_unlock_sse_get_and_reconnect_share_one_authoritative_transition
     assert_eq!(current_get.game.trust, baseline.view.game.trust);
     assert_eq!(current_get.game.processors, baseline.view.game.processors);
     assert_eq!(current_get.game.memory, baseline.view.game.memory);
+    assert_ops(&baseline.view);
+    assert_ops(&current_get);
 
     // The repeat is rejected at empty Wire and cannot partially mutate or announce.
     let repeat = command_receipt(server.address, "m2-c01-sse-repeat");
@@ -774,6 +792,8 @@ fn computational_unlock_sse_get_and_reconnect_share_one_authoritative_transition
     assert_event(&later);
     assert!(!later.view.game.computing_hidden && !later.view.game.projects_hidden);
     assert_eq!(later.view.game.console_messages, transition_messages);
+    assert_ops(&later_get);
+    assert_ops(&later.view);
     assert_eq!(
         later
             .view
@@ -787,4 +807,81 @@ fn computational_unlock_sse_get_and_reconnect_share_one_authoritative_transition
         1
     );
     server.stop();
+}
+
+#[test]
+fn retained_v4_combined_ops_decode_through_get_sse_and_reconnect() {
+    let nines = "9".repeat(16_384);
+    let power_of_ten = format!("1{}", "0".repeat(16_383));
+    for (processors, standard, temporary, combined) in [
+        (1, "1000", &nines, format!("1{}999", "0".repeat(16_381))),
+        (
+            1,
+            "1000",
+            &power_of_ten,
+            format!("1{}1000", "0".repeat(16_379)),
+        ),
+        // No generation in this retained zero-Processor state, so real ticks
+        // leave the carry and full fractional suffix intact.
+        (
+            0,
+            "999.000000000000000001",
+            &nines,
+            format!("1{}998.000000000000000001", "0".repeat(16_381)),
+        ),
+    ] {
+        let seed_temporary = NonNegativeAmount::parse(temporary).unwrap();
+        let server = TestServer::start(move |state| {
+            let clips = NonNegativeAmount::from_i128(2_000).unwrap();
+            state.pro.lifetime_clips = clips.clone();
+            state.pro.unsold_clips = clips.clone();
+            state.pro.unused_clips = clips;
+            state.pro.computing_hidden = false;
+            state.pro.projects_hidden = false;
+            state.pro.processors = IntegralAmount::from_i128(processors);
+            state.pro.standard_ops = NonNegativeAmount::parse(standard).unwrap();
+            state.pro.temporary_ops = seed_temporary;
+
+            let snapshot = Snapshot::capture(state, 0).unwrap();
+            let bytes = snapshot.to_canonical_bytes().unwrap();
+            let restored = Snapshot::from_canonical_bytes(&bytes).unwrap();
+            assert_eq!(restored, snapshot);
+            *state = restored.restore().unwrap().state;
+        });
+        let got = get(server.address);
+        let assert_ops = |view: &GameView| {
+            assert_eq!(view.game.standard_ops.to_string(), standard);
+            assert_eq!(view.game.temporary_ops.to_string(), temporary.as_str());
+            assert_eq!(view.game.combined_ops.to_string(), combined);
+            assert_eq!(view.game.standard_ops_capacity.to_string(), "1000");
+        };
+        assert_ops(&got);
+        let mut invalid = serde_json::to_value(&got).unwrap();
+        invalid["game"]["temporary_ops"] = json!("9".repeat(16_385));
+        assert!(serde_json::from_value::<GameView>(invalid).is_err());
+        let mut invalid = serde_json::to_value(&got).unwrap();
+        invalid["game"]["combined_ops"] = json!("9".repeat(16_405));
+        assert!(serde_json::from_value::<GameView>(invalid).is_err());
+
+        let mut stream = SseClient::connect(server.address, None);
+        let initial = stream.next().unwrap();
+        assert_event(&initial);
+        assert_eq!(initial.view.run_id, got.run_id);
+        assert_ops(&initial.view);
+        assert_eq!(
+            initial.raw["game"]["combined_ops"].as_str(),
+            Some(combined.as_str())
+        );
+        let update = stream.next_revision(initial.view.revision.get() + 1);
+        assert_ops(&update.view);
+        drop(stream);
+
+        let mut reconnect = SseClient::connect(server.address, Some(&update.id));
+        let baseline = reconnect.next().unwrap();
+        assert_event(&baseline);
+        assert_ops(&baseline.view);
+        assert!(baseline.view.revision >= update.view.revision);
+        drop(reconnect);
+        server.stop();
+    }
 }

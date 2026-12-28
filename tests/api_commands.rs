@@ -188,6 +188,7 @@ fn assert_fresh_view(response: &HttpResponse) -> GameView {
             "auto_clippers",
             "available_trust",
             "clips_sold",
+            "combined_ops",
             "computing_hidden",
             "console_messages",
             "demand",
@@ -237,6 +238,7 @@ fn assert_fresh_view(response: &HttpResponse) -> GameView {
         "memory",
         "standard_ops",
         "temporary_ops",
+        "combined_ops",
         "standard_ops_capacity",
         "auto_clippers",
         "auto_clipper_cost",
@@ -277,6 +279,7 @@ fn assert_fresh_view(response: &HttpResponse) -> GameView {
     assert_eq!(view.game.memory.to_string(), "1");
     assert_eq!(view.game.standard_ops.to_string(), "0");
     assert_eq!(view.game.temporary_ops.to_string(), "0");
+    assert_eq!(view.game.combined_ops.to_string(), "0");
     assert_eq!(view.game.standard_ops_capacity.to_string(), "1000");
     assert!(view.game.computing_hidden);
     assert!(view.game.projects_hidden);
@@ -850,7 +853,8 @@ fn closed_allocation_commands_cover_retries_arguments_full_capacity_and_domain()
     assert_eq!(full.game.processors.to_string(), "2");
     assert_eq!(full.game.memory.to_string(), "2");
     assert_eq!(full.game.standard_ops_capacity.to_string(), "2000");
-    assert_eq!(full.game.standard_ops.to_string(), "0");
+    assert!(full.game.standard_ops <= full.game.standard_ops_capacity);
+    assert_eq!(full.game.combined_ops, full.game.standard_ops);
     assert_eq!(full.game.temporary_ops.to_string(), "0");
     assert_eq!(
         post(server.address, &add_p_body),
@@ -899,6 +903,7 @@ fn closed_allocation_commands_cover_retries_arguments_full_capacity_and_domain()
             .unwrap();
         state.pro.memory = IntegralAmount::from_i128(1);
         state.pro.creativity_speed = NonNegativeAmount::from_i128(1).unwrap();
+        state.pro.standard_ops = NonNegativeAmount::from_i128(1000).unwrap();
     });
     let before = get(outward_server.address).view();
     assert_eq!(before.game.available_trust.to_string(), "1");

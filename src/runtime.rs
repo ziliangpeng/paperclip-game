@@ -572,6 +572,8 @@ impl<C: MonotonicClock> Writer<C> {
         economy::advance_auto_clippers(&mut candidate, cadence.second_due)
             .map_err(RuntimeFailure::Economy)?;
         economy::observe_computational_resources(&mut candidate.pro);
+        // The source checks the computing milestone before this update's Ops.
+        economy::advance_standard_ops(&mut candidate.pro).map_err(RuntimeFailure::Economy)?;
         economy::observe_trust_targets(&mut candidate.pro).map_err(RuntimeFailure::Economy)?;
         self.state = candidate;
         self.revision = next_revision;
@@ -1134,8 +1136,13 @@ mod tests {
         assert!(handle.view().game.pro.computing_hidden);
         assert!(handle.view().game.pro.projects_hidden);
 
+        clock.advance(Duration::from_millis(10));
+        let locked = wait_for(&handle, |view| view.game.clock.update_count() == 1).await;
+        assert!(locked.game.pro.computing_hidden);
+        assert!(locked.game.pro.standard_ops.amount().is_zero());
+
         let applied = handle.execute(command(42_000)).await.unwrap();
-        assert_eq!(applied.revision, 1);
+        assert_eq!(applied.revision, 2);
         assert_eq!(applied.result, Ok(()));
         let unlocked = handle.view();
         assert_eq!(unlocked.game.pro.lifetime_clips.to_string(), "2000");
@@ -1156,11 +1163,13 @@ mod tests {
             1
         );
 
+        assert_eq!(unlocked.game.clock.update_count(), 1);
+        assert!(unlocked.game.pro.standard_ops.amount().is_zero());
         let replay = handle.execute(command(42_000)).await.unwrap();
         assert_eq!(replay, applied);
         assert_eq!(handle.view().game.pro, unlocked.game.pro);
         let rejected = handle.execute(command(42_001)).await.unwrap();
-        assert_eq!(rejected.revision, 1);
+        assert_eq!(rejected.revision, 2);
         assert_eq!(
             rejected.result,
             Err(CommandRejection::Conversion(
@@ -1170,8 +1179,10 @@ mod tests {
         assert_eq!(handle.view().game.pro, unlocked.game.pro);
 
         clock.advance(Duration::from_millis(10));
-        let after_tick = wait_for(&handle, |view| view.game.clock.update_count() == 1).await;
-        assert_eq!(after_tick.game.pro, unlocked.game.pro);
+        let after_tick = wait_for(&handle, |view| view.game.clock.update_count() == 2).await;
+        let mut expected = unlocked.game.pro.clone();
+        expected.standard_ops = NonNegativeAmount::parse("0.1").unwrap();
+        assert_eq!(after_tick.game.pro, expected);
         assert_eq!(
             after_tick
                 .game
@@ -1182,6 +1193,34 @@ mod tests {
                 .count(),
             1
         );
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn production_crossing_earns_ops_on_the_unlock_update() {
+        use crate::game::amount::IntegralAmount;
+        use crate::game::clock::UPDATE_QUANTUM;
+
+        let mut state = GameState::fresh(GameRng::from_test_seed([44_u8; 32]));
+        let clips = NonNegativeAmount::from_i128(1_999).unwrap();
+        state.pro.lifetime_clips = clips.clone();
+        state.pro.unsold_clips = clips.clone();
+        state.pro.unused_clips = clips;
+        state.pro.auto_clippers = IntegralAmount::from_i128(50);
+        state.pro.auto_clipper_revealed = true;
+        let (runtime, handle, clock) = test_runtime_with_state(state);
+
+        clock.advance(UPDATE_QUANTUM);
+        let locked = wait_for(&handle, |view| view.game.clock.update_count() == 1).await;
+        assert_eq!(locked.game.pro.lifetime_clips.to_string(), "1999.5");
+        assert!(locked.game.pro.computing_hidden);
+        assert!(locked.game.pro.standard_ops.amount().is_zero());
+
+        clock.advance(UPDATE_QUANTUM);
+        let unlocked = wait_for(&handle, |view| view.game.clock.update_count() == 2).await;
+        assert_eq!(unlocked.game.pro.lifetime_clips.to_string(), "2000");
+        assert!(!unlocked.game.pro.computing_hidden);
+        assert_eq!(unlocked.game.pro.standard_ops.to_string(), "0.1");
         runtime.shutdown().await.unwrap();
     }
 
@@ -1222,6 +1261,7 @@ mod tests {
             unlocked.game.pro.console_messages[4],
             economy::COMPUTATIONAL_RESOURCES_UNLOCK_MESSAGE
         );
+        assert_eq!(unlocked.game.pro.standard_ops.to_string(), "0.1");
         let latched_messages = unlocked.game.pro.console_messages.clone();
 
         clock.advance(Duration::from_millis(90));
@@ -1229,6 +1269,7 @@ mod tests {
         assert!(!repeated.game.pro.computing_hidden);
         assert!(!repeated.game.pro.projects_hidden);
         assert_eq!(repeated.game.pro.console_messages, latched_messages);
+        assert_eq!(repeated.game.pro.standard_ops.to_string(), "1");
         runtime.shutdown().await.unwrap();
     }
 
@@ -1296,6 +1337,7 @@ mod tests {
         assert_eq!(crossed.game.pro.processors.to_string(), "2");
         assert_eq!(crossed.game.pro.memory.to_string(), "1");
         assert_eq!(crossed.game.pro.available_trust_capacity().to_string(), "1");
+        assert_eq!(crossed.game.pro.standard_ops.to_string(), "17.1");
         assert_eq!(
             crossed.game.pro.console_messages,
             [
@@ -1342,10 +1384,11 @@ mod tests {
         assert_eq!(repeated.process.applied_commands, 2);
         assert_eq!(repeated.process.rejected_commands, 2);
         assert_eq!(repeated.process.retry_hits, 2);
-        assert_eq!(repeated.game.pro, filled.game.pro);
-        assert_eq!(repeated.game.pro.standard_ops, initial_pro.standard_ops);
+        let mut expected = filled.game.pro.clone();
+        assert_eq!(expected.standard_ops.to_string(), "17.1");
+        expected.standard_ops = NonNegativeAmount::parse("17.3").unwrap();
+        assert_eq!(repeated.game.pro, expected);
         assert_eq!(repeated.game.pro.temporary_ops, initial_pro.temporary_ops);
-        runtime.shutdown().await.unwrap();
         let saved = persistence.shutdown(repeated.clone()).await.unwrap();
         assert_eq!(saved.last_committed_revision, Some(repeated.revision));
 
@@ -1360,16 +1403,26 @@ mod tests {
         let resumed_handle = resumed.handle();
         assert_eq!(resumed_handle.view().game.pro, repeated.game.pro);
 
+        clock.advance(UPDATE_QUANTUM);
         resume_clock.advance(UPDATE_QUANTUM);
+        let uninterrupted = wait_for(&handle, |view| view.game.clock.update_count() == 3).await;
         let continued = wait_for(&resumed_handle, |view| view.game.clock.update_count() == 3).await;
+        assert_eq!(continued.game.pro, uninterrupted.game.pro);
+        assert_eq!(continued.game.clock, uninterrupted.game.clock);
+        assert_eq!(
+            continued.game.rng_state_hex(),
+            uninterrupted.game.rng_state_hex()
+        );
         assert_eq!(continued.revision, revision + 1);
-        assert_eq!(continued.game.pro, repeated.game.pro);
+        expected.standard_ops = NonNegativeAmount::parse("17.5").unwrap();
+        assert_eq!(continued.game.pro, expected);
         // A new runtime evaluates current capacity, not a process-local retry record.
         let after_restore = resumed_handle.execute(extra).await.unwrap();
         assert_eq!(after_restore.result, full);
         assert_eq!(after_restore.revision, continued.revision);
-        assert_eq!(resumed_handle.view().game.pro, repeated.game.pro);
+        assert_eq!(resumed_handle.view().game.pro, expected);
         resumed.shutdown().await.unwrap();
+        runtime.shutdown().await.unwrap();
     }
 
     #[tokio::test]

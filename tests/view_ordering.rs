@@ -42,6 +42,7 @@ fn view_json(run_id: &str, revision: u64, clips: &str) -> Value {
             "memory": "1",
             "standard_ops": "0",
             "temporary_ops": "0",
+            "combined_ops": "0",
             "standard_ops_capacity": "1000",
             "computing_hidden": true,
             "projects_hidden": true,

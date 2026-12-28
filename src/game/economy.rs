@@ -311,6 +311,22 @@ pub fn add_memory(state: &mut ProState) -> Result<(), EconomyError> {
     Ok(())
 }
 
+/// Regenerate one 10 ms update of standard Operations once computing is unlocked.
+pub(crate) fn advance_standard_ops(state: &mut ProState) -> Result<(), EconomyError> {
+    if state.computing_hidden {
+        return Ok(());
+    }
+    let capacity = state
+        .standard_ops_capacity()
+        .ok_or(EconomyError::InvalidState)?;
+    // Integral Processors are divisible by ten on the 10^-18 Amount grid.
+    let increment = Amount::from_mantissa(state.processors.amount().mantissa() / 10u8)
+        .nonnegative()
+        .map_err(|_| EconomyError::InvalidState)?;
+    state.standard_ops = state.standard_ops.add_exact(&increment).min(capacity);
+    Ok(())
+}
+
 /// Latch reveal only after the authoritative Funds balance actually reaches 5.
 pub fn observe_auto_clipper_reveal(state: &mut ProState) {
     if !state.auto_clipper_revealed && state.funds >= Amount::from_i128(5) {
@@ -540,6 +556,65 @@ mod tests {
 
     fn game() -> GameState {
         GameState::fresh(GameRng::from_test_seed([7u8; 32]))
+    }
+
+    #[test]
+    fn standard_ops_regeneration_is_exact_for_small_and_large_counts() {
+        for (processors, first, second) in [(1, "0.1", "10"), (2, "0.2", "20")] {
+            let mut state = ProState::fresh();
+            state.processors = IntegralAmount::from_i128(processors);
+            advance_standard_ops(&mut state).unwrap();
+            assert!(state.standard_ops.amount().is_zero());
+            state.computing_hidden = false;
+            advance_standard_ops(&mut state).unwrap();
+            assert_eq!(state.standard_ops, positive(first));
+            for _ in 1..100 {
+                advance_standard_ops(&mut state).unwrap();
+            }
+            assert_eq!(state.standard_ops, positive(second));
+        }
+
+        let mut state = ProState::fresh();
+        state.computing_hidden = false;
+        state.processors = IntegralAmount::from_i128(90_071_992_547_409_931);
+        state.memory = IntegralAmount::from_i128(90_071_992_547_409_932);
+        state.standard_ops = positive("0.000000000000000001");
+        state.temporary_ops = positive("1.000000000000000001");
+        advance_standard_ops(&mut state).unwrap();
+        assert_eq!(
+            state.standard_ops,
+            positive("9007199254740993.100000000000000001")
+        );
+        assert_eq!(state.temporary_ops, positive("1.000000000000000001"));
+    }
+
+    #[test]
+    fn standard_ops_caps_without_banking_surplus_before_memory_allocation() {
+        let mut state = ProState::fresh();
+        state.computing_hidden = false;
+        state.trust = IntegralAmount::from_i128(3);
+        state.standard_ops = positive("999.85");
+        state.temporary_ops = positive("2.000000000000000001");
+        advance_standard_ops(&mut state).unwrap();
+        assert_eq!(state.standard_ops, positive("999.95"));
+        advance_standard_ops(&mut state).unwrap();
+        assert_eq!(state.standard_ops, positive("1000"));
+        for _ in 0..100 {
+            advance_standard_ops(&mut state).unwrap();
+            assert_eq!(state.standard_ops, positive("1000"));
+        }
+        add_memory(&mut state).unwrap();
+        assert_eq!(state.standard_ops_capacity().unwrap(), positive("2000"));
+        assert_eq!(state.standard_ops, positive("1000"));
+        advance_standard_ops(&mut state).unwrap();
+        assert_eq!(state.standard_ops, positive("1000.1"));
+        let capacity = positive("2000");
+        for _ in 0..10_001 {
+            advance_standard_ops(&mut state).unwrap();
+            assert!(state.standard_ops <= capacity);
+        }
+        assert_eq!(state.standard_ops, capacity);
+        assert_eq!(state.temporary_ops, positive("2.000000000000000001"));
     }
 
     #[test]
