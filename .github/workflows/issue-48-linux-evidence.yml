@@ -1,0 +1,41 @@
+name: Slow observer Linux evidence
+
+on:
+  push:
+    branches:
+      - issue-48-linux-evidence
+
+permissions:
+  contents: read
+
+jobs:
+  repeat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Check out the triggering revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Record host and toolchain
+        run: |
+          uname -sm
+          rustc --version
+          git log -2 --format=%h%n%s
+      - name: Repeat the exact test on Linux
+        run: |
+          for attempt in {1..20}; do
+            echo "Exact test attempt $attempt/20"
+            cargo test --locked --lib view_broadcast::tests::slow_observer_queue_disconnects_while_real_writer_continues -- --exact --nocapture
+          done
+      - name: Repeat the library suite with normal test parallelism
+        if: ${{ !cancelled() }}
+        run: |
+          for attempt in {1..20}; do
+            echo "Library suite attempt $attempt/20"
+            cargo test --locked --lib
+          done

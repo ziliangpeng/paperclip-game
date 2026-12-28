@@ -228,7 +228,18 @@ mod tests {
             }
         })
         .await
-        .expect("unpolled product connection reaches its explicit lag disconnect");
+        .unwrap_or_else(|error| {
+            let current = handle.view();
+            panic!(
+                "unpolled product connection reaches its explicit lag disconnect: {error:?}; expected ticks {expected_updates}, published ticks {}, revision {}, queue len {}, closed {}, writer turns {}, lag debt {}",
+                current.game.clock.update_count(),
+                current.revision,
+                updates.len(),
+                updates.is_closed(),
+                current.process.writer_turns,
+                current.process.lag_debt_nanos,
+            );
+        });
         let progressed = handle.view();
         assert!(progressed.game.clock.update_count() >= 100);
         assert!(progressed.revision >= 100);
