@@ -777,14 +777,25 @@ async fn real_view_preserves_huge_tiny_and_zero_amounts_without_exposing_interna
     server.stop().await;
 }
 
-struct TypedViewStream(BufReader<TcpStream>);
+struct TypedViewStream {
+    reader: BufReader<TcpStream>,
+    max_frame_bytes: usize,
+}
 
 impl TypedViewStream {
     fn connect(address: SocketAddr, last_event_id: Option<&str>) -> Self {
-        Self(BufReader::new(connect_active_stream(
-            address,
-            last_event_id,
-        )))
+        Self::connect_with_limit(address, last_event_id, 96 * 1024)
+    }
+
+    fn connect_with_limit(
+        address: SocketAddr,
+        last_event_id: Option<&str>,
+        max_frame_bytes: usize,
+    ) -> Self {
+        Self {
+            reader: BufReader::new(connect_active_stream(address, last_event_id)),
+            max_frame_bytes,
+        }
     }
 
     fn next(&mut self) -> (String, GameView) {
@@ -793,15 +804,15 @@ impl TypedViewStream {
         let mut pending = Vec::new();
         while !pending.ends_with(b"\n\n") {
             let mut header = String::new();
-            (&mut self.0).take(32).read_line(&mut header).unwrap();
+            (&mut self.reader).take(32).read_line(&mut header).unwrap();
             assert!(header.ends_with("\r\n"));
             let size = usize::from_str_radix(header.trim(), 16).unwrap();
-            assert!(size > 0 && size + pending.len() <= 96 * 1024);
+            assert!(size > 0 && size + pending.len() <= self.max_frame_bytes);
             let offset = pending.len();
             pending.resize(offset + size, 0);
-            self.0.read_exact(&mut pending[offset..]).unwrap();
+            self.reader.read_exact(&mut pending[offset..]).unwrap();
             let mut ending = [0; 2];
-            self.0.read_exact(&mut ending).unwrap();
+            self.reader.read_exact(&mut ending).unwrap();
             assert_eq!(ending, *b"\r\n");
         }
         let text = std::str::from_utf8(&pending).unwrap();
@@ -1048,6 +1059,9 @@ async fn retained_max_trust_award_and_memory_allocation_decode_live() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retained_large_trust_cursor_and_available_trust_decode_live() {
+    // This frame carries three wide C01 values, a wide award, and up to
+    // three ordinary-bound M1 ledgers. Give only this fixture their budget.
+    let limit = 7 * (MAX_CANONICAL_BYTES + 1) + 2 * 1024;
     let zeros = "0".repeat(MAX_CANONICAL_BYTES - 1);
     let prior = format!("7{}", "9".repeat(MAX_CANONICAL_BYTES - 1));
     let mut state = retained_computing(&prior, "1");
@@ -1057,7 +1071,7 @@ async fn retained_large_trust_cursor_and_available_trust_decode_live() {
     state.pro.trust_target_predecessor = integral(&format!("7{zeros}"));
     state.pro.next_trust_target = integral(&format!("8{zeros}"));
     let (server, _) = retained_server(&state);
-    let mut stream = TypedViewStream::connect(server.address, None);
+    let mut stream = TypedViewStream::connect_with_limit(server.address, None, limit);
     let (id, initial) = stream.next();
     assert_eq!(initial, typed_get(server.address).await);
     assert_eq!(
@@ -1078,7 +1092,10 @@ async fn retained_large_trust_cursor_and_available_trust_decode_live() {
         awarded.game.trust.amount()
     );
     drop(stream);
-    assert_live_reconnect(server.address, &id, &awarded).await;
+    assert_eq!(typed_get(server.address).await, awarded);
+    let (_, reconnected) =
+        TypedViewStream::connect_with_limit(server.address, Some(&id), limit).next();
+    assert_eq!(reconnected, awarded);
     server.stop().await;
 }
 
