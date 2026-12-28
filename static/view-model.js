@@ -12,7 +12,13 @@ function splitCanonical(amount) {
 }
 
 function groupInteger(integer) {
-  return integer.replace(/\B(?=([0-9]{3})+(?![0-9]))/g, ",");
+  if (integer.length <= 3) return integer;
+  const first = integer.length % 3 || 3;
+  const groups = [integer.slice(0, first)];
+  for (let offset = first; offset < integer.length; offset += 3) {
+    groups.push(integer.slice(offset, offset + 3));
+  }
+  return groups.join(",");
 }
 
 export function formatAmountForDisplay(amount, {currency = false, group = true} = {}) {

@@ -137,6 +137,7 @@ def run_large_award(m1: Any, unlock: Any, binary: Path, case: dict[str, Any],
                 "large exact Trust announcement through native SSE")
             assert applied_dom["runId"] == before["run_id"]
             assert applied_dom["headlineTooltip"] == str(target)
+            assert applied_dom["headlineText"] == format(target, ",")
             assert state.get_record is not None and not state.get_record["delivered"]
         finally:
             state.get_release.set()
@@ -183,6 +184,7 @@ def run_large_award(m1: Any, unlock: Any, binary: Path, case: dict[str, Any],
                 resources_match(value, expected) and value["runId"] == recovered["run_id"],
                 "large exact award recovered by the browser's GET alone")
             assert recovered_dom["headlineTooltip"] == str(target)
+            assert recovered_dom["headlineText"] == format(target, ",")
         finally:
             state.first_stream_release.set()
         unlock.public(agent, "raise_price", "large-award-post-recovery-continuation")
