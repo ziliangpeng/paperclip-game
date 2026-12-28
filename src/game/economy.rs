@@ -1,6 +1,8 @@
 //! Exact G02 commands and 100 ms economy rules.
 
-use super::amount::{Amount, IntegralAmount, MAX_CANONICAL_BYTES, NonNegativeAmount, SafeU64};
+use super::amount::{
+    Amount, IntegralAmount, MAX_CANONICAL_BYTES, MAX_SAFE_JSON_INTEGER, NonNegativeAmount, SafeU64,
+};
 use super::conversion::{ConversionError, convert_wire_ratio};
 use super::evaluator::{EvaluatorError, ExactRatio, creativity_speed, sale_request, wire_quote};
 use super::rng::GameRng;
@@ -213,6 +215,12 @@ fn integral_from_whole(value: BigInt) -> Result<IntegralAmount, EconomyError> {
         .map_err(|_| EconomyError::InvalidState)
 }
 
+// An award is at most lifetime production. From a decoded state, lifetime,
+// Wire, and spool length are each below 10^MAX_CANONICAL_BYTES. Only Wire
+// purchases add to lifetime + Wire, and SafeU64 bounds their number. Allow
+// the decimal width of (MAX_SAFE_JSON_INTEGER + 2) times that initial scale.
+const MAX_TRUST_TARGET_DIGITS: usize =
+    MAX_CANONICAL_BYTES + (MAX_SAFE_JSON_INTEGER + 2).ilog10() as usize + 1;
 const TRUST_TARGET_PREFIX: &str = "Trust target ";
 const TRUST_TARGET_SUFFIX: &str = " reached: +1 Trust; Processor/Memory capacity increased.";
 
@@ -224,13 +232,13 @@ pub(crate) fn valid_console_message(message: &str) -> bool {
     if message.len() <= 256 {
         return message.is_ascii() && !message.chars().any(char::is_control);
     }
-    // Only an exact award for a canonical snapshot-sized positive target
-    // can use the larger allowance. All other lines keep the old guard.
+    // Only an exact positive target award can use the larger allowance.
+    // All other lines keep the old guard.
     message
         .strip_prefix(TRUST_TARGET_PREFIX)
         .and_then(|line| line.strip_suffix(TRUST_TARGET_SUFFIX))
         .is_some_and(|target| {
-            target.len() <= MAX_CANONICAL_BYTES
+            target.len() <= MAX_TRUST_TARGET_DIGITS
                 && target.starts_with(|first: char| matches!(first, '1'..='9'))
                 && target.bytes().all(|byte| byte.is_ascii_digit())
         })

@@ -209,6 +209,30 @@ def run_large_award(m1: Any, unlock: Any, binary: Path, case: dict[str, Any],
     }
 
 
+def check_award_decoder_boundary(page: Any, fresh: dict[str, Any]) -> list[int]:
+    # Exercise the production decoder inside Chrome without claiming a restart
+    # through the separate snapshot Amount limit.
+    digits = page.evaluate(f"""(async () => {{
+      const {{assertCompleteGameView}} = await import('/static/stream.js');
+      const view = {json.dumps(fresh)};
+      let previous = 0n, target = 1000n;
+      for (let index = 1; index < 78384; index++) {{
+        [previous, target] = [target, previous + target];
+      }}
+      const targets = [target, previous + target].map(String);
+      for (const value of targets) {{
+        const message = `Trust target ${{value}} reached: +1 Trust; Processor/Memory capacity increased.`;
+        view.game.console_messages[4] = message;
+        if (assertCompleteGameView(view).game.console_messages[4] !== message) {{
+          throw new Error('Trust award changed during View validation');
+        }}
+      }}
+      return targets.map(value => value.length);
+    }})()""")
+    assert digits == [16_384, 16_385]
+    return digits
+
+
 def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
     from browser_m2_c01 import load_m1_harness
     import browser_m2_c01 as unlock
@@ -221,6 +245,7 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
         agent: api.Client = case["client"]
         started = time.monotonic()
         fresh = unlock.current(agent)
+        decoder_award_digits = check_award_decoder_boundary(page, fresh)
         assert fresh["game"]["computing_hidden"] is True
         assert fresh["game"]["available_trust"] == "0"
         assert fresh["game"]["next_trust_target"] == "3000"
@@ -521,6 +546,7 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
         "status": "pass", "ciCheckoutSha": os.environ.get("GITHUB_SHA"), "browser": version,
         "scope": "ENG-TRUST-OPS-CREATIVITY — allocation/speed/allocation-state slice only",
         "playedTargets": [first["target"], second["target"]],
+        "decoderAwardTargetDigits": decoder_award_digits,
         "allocationPending": allocation_evidence, "largeAward": large,
         "chromeExit": case["chromeExit"], "backendExit": case["backendExit"],
     }

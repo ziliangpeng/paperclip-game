@@ -48,7 +48,11 @@ const INTEGRAL_FIELDS = [
 ];
 const AMOUNT_PATTERN = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]{0,17}[1-9])?$/;
 const MAX_AMOUNT_CHARACTERS = 1_048_576;
-const MAX_TRUST_TARGET_DIGITS = 16 * 1024;
+// Match the Rust award bound: decoded lifetime and Wire, plus at most
+// Number.MAX_SAFE_INTEGER purchases of a decoded spool, bound production.
+const MAX_SNAPSHOT_AMOUNT_BYTES = 16 * 1024;
+const MAX_TRUST_TARGET_DIGITS = MAX_SNAPSHOT_AMOUNT_BYTES +
+  (BigInt(Number.MAX_SAFE_INTEGER) + 2n).toString().length;
 const TRUST_TARGET_PREFIX = "Trust target ";
 const TRUST_TARGET_SUFFIX = " reached: +1 Trust; Processor/Memory capacity increased.";
 const CONSOLE_LINE_COUNT = 5;
