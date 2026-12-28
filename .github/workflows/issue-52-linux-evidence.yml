@@ -1,0 +1,60 @@
+name: CDP browser Linux repeat evidence
+
+on:
+  push:
+    branches:
+      - issue-52-linux-evidence
+
+permissions:
+  contents: read
+
+jobs:
+  repeat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Check out the evidence revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Select stable Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          check-latest: false
+
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Record the platform and confirm the evidence tree
+        run: |
+          uname -sm
+          test "$(uname -s)" = Linux
+          test "$(uname -m)" = x86_64
+          rustc --version
+          python3 --version
+          git log -2 --format='%H %s'
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/issue-52-linux-evidence.yml
+
+      - name: Prove split frames are reassembled
+        run: python3 -B -m unittest discover -s tests -p test_browser_websocket.py -v
+
+      - name: Build locked library and binary
+        run: cargo build --locked
+
+      - name: Run ten consecutive full browser suite repetitions
+        run: |
+          set -e
+          for attempt in {1..10}; do
+            echo "Browser suite run $attempt/10"
+            timeout 20m bash -ec '
+              python3 -B scripts/check_browser_stream.py target/debug/paperclip-game --require-browser
+              python3 -B scripts/run_browser_tests.py target/debug/paperclip-game --require-browser
+            '
+            echo "Browser suite run $attempt/10 passed"
+          done
