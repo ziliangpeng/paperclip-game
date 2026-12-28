@@ -347,7 +347,7 @@ def run_live_width_allocations(m1: Any, unlock: Any, binary: Path,
             "clips_sold": "2999", "wire": "2001" if two_awards else "1", "trust": nines,
             "next_trust_target": "3000", "trust_target_predecessor": "2000", "processors": "1",
             "memory": nines if two_awards else "1", "creativity_speed": "1",
-            "standard_ops": "0", "temporary_ops": "0", "auto_clipper_revealed": two_awards,
+            "standard_ops": "0", "temporary_ops": "0", "auto_clipper_revealed": True,
             "auto_clippers": "200100" if two_awards else "0", "auto_clipper_cost": "5",
             "auto_clipper_rate": "0", "auto_clipper_production_accumulator": "0",
             "console_messages": ["", "", "", "", unlock.ANNOUNCEMENT],
@@ -813,10 +813,18 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
             assert_view_ops(reconnected, restored_ops(reconnected["clock"]["update_count"]))
         trace.append({"observe": "restart and old-run reconnect", "savedRevision": saved["revision"],
                       "oldRunLastEventId": last_event_id, "get": recovered, "sse": reconnected})
-        page.call("Page.reload", {"ignoreCache": True})
-        recovered_dom = unlock.wait_dom(m1, page, lambda value: value.get("runId") == recovered["run_id"] and
-                                        value["trust"] == "4" and value["nextTrustTarget"] == "8000",
-                                        "native refreshed recovered Trust/allocation", timeout=15)
+        page.call("Page.reload", {"ignoreCache": True,
+                                  "scriptToEvaluateOnLoad": "window.c01Reloaded = true;"})
+
+        def refreshed_dom() -> dict[str, Any]:
+            # The old document can be destroyed before the new DOM is ready.
+            if not page.evaluate("window.c01Reloaded === true && document.readyState !== 'loading'"):
+                return {}
+            return m1.dom_state(page)
+
+        recovered_dom = m1.wait_for(refreshed_dom, lambda value: value.get("runId") == recovered["run_id"] and
+                                    value["trust"] == "4" and value["nextTrustTarget"] == "8000",
+                                    "native refreshed recovered Trust/allocation", timeout=15)
         assert resources_match(recovered_dom, recovered["game"])
         assert recovered_dom["consoleMessages"].count(expected_announcement) == 1
         assert recovered_dom["standardOpsCapacity"] == "2000"
