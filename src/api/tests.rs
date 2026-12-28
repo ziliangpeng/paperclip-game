@@ -1,11 +1,12 @@
 use super::*;
-use crate::game::amount::Amount;
+use crate::game::amount::{Amount, IntegralAmount, MAX_CANONICAL_BYTES, NonNegativeAmount};
 use crate::game::rng::GameRng;
 use crate::game::state::GameState;
 use crate::health::PersistenceFailure;
 use crate::runtime::{CommandTestGate, MonotonicClock, RuntimeHandle};
+use crate::snapshot::Snapshot;
 use serde_json::{Value, json};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -167,13 +168,16 @@ fn blocking_request(address: SocketAddr, method: &str, path: &str, body: &[u8]) 
     }
 }
 
-fn connect_active_stream(address: SocketAddr) -> TcpStream {
+fn connect_active_stream(address: SocketAddr, last_event_id: Option<&str>) -> TcpStream {
     let mut stream = TcpStream::connect_timeout(&address, TEST_TIMEOUT).unwrap();
     stream.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
     stream.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+    let last = last_event_id
+        .map(|value| format!("Last-Event-ID: {value}\r\n"))
+        .unwrap_or_default();
     write!(
         stream,
-        "GET /api/game/stream HTTP/1.1\r\nHost: {address}\r\nAccept: text/event-stream\r\n\r\n"
+        "GET /api/game/stream HTTP/1.1\r\nHost: {address}\r\nAccept: text/event-stream\r\n{last}\r\n"
     )
     .unwrap();
     let mut headers = Vec::new();
@@ -458,7 +462,7 @@ async fn production_serve_drains_21_accepted_disconnected_commands_before_return
     timeout(TEST_TIMEOUT, gate.wait_entered(1))
         .await
         .expect("one accepted command is local pending at the real writer");
-    let active_stream = connect_active_stream(server.address);
+    let active_stream = connect_active_stream(server.address, None);
     assert_eq!(server.state.retry.registered_count(), 21);
     assert_eq!(server.state.retry.tracked_count(), 21);
     let state = server.state.clone();
@@ -770,5 +774,359 @@ async fn real_view_preserves_huge_tiny_and_zero_amounts_without_exposing_interna
     assert_eq!(after.run_id, run_before);
     assert_eq!(after.revision, 0);
     assert_eq!(after.game.pro.lifetime_clips.to_string(), "0");
+    server.stop().await;
+}
+
+struct TypedViewStream {
+    reader: BufReader<TcpStream>,
+    max_frame_bytes: usize,
+}
+
+impl TypedViewStream {
+    fn connect(address: SocketAddr, last_event_id: Option<&str>) -> Self {
+        Self::connect_with_limit(address, last_event_id, 96 * 1024)
+    }
+
+    fn connect_with_limit(
+        address: SocketAddr,
+        last_event_id: Option<&str>,
+        max_frame_bytes: usize,
+    ) -> Self {
+        Self {
+            reader: BufReader::new(connect_active_stream(address, last_event_id)),
+            max_frame_bytes,
+        }
+    }
+
+    fn next(&mut self) -> (String, GameView) {
+        // Five concurrently wide C01 fields make these particular full frames
+        // larger than the separate 64 KiB limit used by ordinary SSE probes.
+        let mut pending = Vec::new();
+        while !pending.ends_with(b"\n\n") {
+            let mut header = String::new();
+            (&mut self.reader).take(32).read_line(&mut header).unwrap();
+            assert!(header.ends_with("\r\n"));
+            let size = usize::from_str_radix(header.trim(), 16).unwrap();
+            assert!(size > 0 && size + pending.len() <= self.max_frame_bytes);
+            let offset = pending.len();
+            pending.resize(offset + size, 0);
+            self.reader.read_exact(&mut pending[offset..]).unwrap();
+            let mut ending = [0; 2];
+            self.reader.read_exact(&mut ending).unwrap();
+            assert_eq!(ending, *b"\r\n");
+        }
+        let text = std::str::from_utf8(&pending).unwrap();
+        let mut lines = text.lines();
+        let mut header = [lines.next().unwrap(), lines.next().unwrap()];
+        header.sort_unstable();
+        assert_eq!(header[0], "event: game_view");
+        let id = header[1].strip_prefix("id: ").unwrap();
+        let data = lines.next().unwrap().strip_prefix("data: ").unwrap();
+        assert_eq!(lines.next(), Some(""));
+        let view: GameView = serde_json::from_str(data).expect("typed SSE GameView");
+        assert_eq!(id, format!("{}:{}", view.run_id, view.revision.get()));
+        (id.to_owned(), view)
+    }
+}
+
+fn integral(text: &str) -> IntegralAmount {
+    Amount::parse(text).unwrap().integral().unwrap()
+}
+
+fn nonnegative(text: &str) -> NonNegativeAmount {
+    Amount::parse(text).unwrap().nonnegative().unwrap()
+}
+
+fn retained_server(state: &GameState) -> (TestServer, Arc<TestClock>) {
+    let bytes = Snapshot::capture(state, 0)
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+    let retained = Snapshot::from_canonical_bytes(&bytes)
+        .unwrap()
+        .restore()
+        .unwrap();
+    assert_eq!(retained.state.pro, state.pro);
+    let gate = Arc::new(CommandTestGate::default());
+    gate.release();
+    let clock = Arc::new(TestClock::new());
+    (
+        TestServer::start(retained.state, gate, Arc::clone(&clock)),
+        clock,
+    )
+}
+
+fn retained_computing(lifetime: &str, wire: &str) -> GameState {
+    let mut state = state_with_wire(wire);
+    state.pro.lifetime_clips = nonnegative(lifetime);
+    state.pro.unused_clips = state.pro.lifetime_clips.clone();
+    state.pro.clips_sold = state.pro.lifetime_clips.clone();
+    state.pro.computing_hidden = false;
+    state.pro.projects_hidden = false;
+    state.pro.trust_target_predecessor = IntegralAmount::from_i128(2_000);
+    state.pro.next_trust_target = IntegralAmount::from_i128(3_000);
+    state
+}
+
+async fn tick_to(server: &TestServer, clock: &TestClock, ticks: u64) {
+    assert!(ticks > 0 && ticks < 6_000);
+    let mut watch = server.handle.subscribe();
+    let target = watch.borrow().game.clock.update_count() + ticks;
+    clock.advance(Duration::from_millis(10 * ticks));
+    let live = timeout(
+        TEST_TIMEOUT,
+        watch.wait_for(|view| view.game.clock.update_count() >= target),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(live.game.clock.update_count(), target);
+}
+
+async fn typed_get(address: SocketAddr) -> GameView {
+    let response = get(address).await;
+    assert_eq!(response.status, 200);
+    serde_json::from_slice(&response.body).expect("typed GET GameView")
+}
+
+async fn assert_live_reconnect(address: SocketAddr, id: &str, expected: &GameView) {
+    assert_eq!(&typed_get(address).await, expected);
+    let (baseline_id, baseline) = TypedViewStream::connect(address, Some(id)).next();
+    assert_eq!(
+        baseline_id,
+        format!("{}:{}", expected.run_id, expected.revision.get())
+    );
+    assert_eq!(&baseline, expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retained_first_tick_ops_width_overflow_decodes_live() {
+    let zeros = "0".repeat(MAX_CANONICAL_BYTES - 1);
+    let nines = "9".repeat(MAX_CANONICAL_BYTES);
+    let large = format!("1{zeros}");
+    for (start, next) in [
+        (&large, format!("{large}.1")),
+        (&nines, format!("{nines}.1")),
+    ] {
+        let mut state = retained_computing("2000", "0");
+        state.pro.memory = integral(&large);
+        state.pro.standard_ops = nonnegative(start);
+        let (server, clock) = retained_server(&state);
+        let mut stream = TypedViewStream::connect(server.address, None);
+        let (id, initial) = stream.next();
+        assert_eq!(initial, typed_get(server.address).await);
+        assert_eq!(initial.game.standard_ops.to_string(), start.as_str());
+        tick_to(&server, &clock, 1).await;
+        let (_, updated) = stream.next();
+        assert_eq!(updated.revision.get(), 1);
+        assert_eq!(updated.game.standard_ops.to_string(), next);
+        assert_eq!(updated.game.combined_ops, updated.game.standard_ops);
+        assert_eq!(next.len(), MAX_CANONICAL_BYTES + 2);
+        drop(stream);
+        assert_live_reconnect(server.address, &id, &updated).await;
+        server.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retained_max_standard_and_combined_ops_decode_live() {
+    let mut state = retained_computing("2000", "0");
+    let nines = "9".repeat(MAX_CANONICAL_BYTES);
+    let max = integral(&nines);
+    state.pro.processors = max.clone();
+    state.pro.memory = max;
+    state.pro.standard_ops = nonnegative("0.000000000000000001");
+    state.pro.temporary_ops = nonnegative("1000.000000000000000001");
+    let (server, clock) = retained_server(&state);
+    let mut stream = TypedViewStream::connect(server.address, None);
+    let (initial_id, initial) = stream.next();
+    assert_eq!(initial, typed_get(server.address).await);
+    assert_eq!(
+        initial.game.standard_ops.to_string(),
+        "0.000000000000000001"
+    );
+    drop(stream);
+
+    // Two clock jumps below the existing 60 s discontinuity threshold;
+    // all 9,998 intervening ticks use the real single-writer path.
+    tick_to(&server, &clock, 5_000).await;
+    tick_to(&server, &clock, 4_998).await;
+    let mut stream = TypedViewStream::connect(server.address, Some(&initial_id));
+    let (prior_id, baseline) = stream.next();
+    assert_eq!(baseline.revision.get(), 9_998);
+    assert_eq!(baseline, typed_get(server.address).await);
+    tick_to(&server, &clock, 1).await;
+    let (standard_id, standard) = stream.next();
+    let capacity = format!("{nines}000");
+    // S_9999 = (B−1) * 9999/10 + 10^-18. Use the exact arithmetic rather
+    // than a decimal approximation to preserve the final fractional digit.
+    let whole = max_ops_at_9999();
+    assert_eq!(standard.revision.get(), 9_999);
+    assert_eq!(standard.game.standard_ops.to_string(), whole);
+    assert_eq!(whole.len(), 16_406);
+    assert_live_reconnect(server.address, &prior_id, &standard).await;
+    tick_to(&server, &clock, 1).await;
+    let (_, combined) = stream.next();
+    assert_eq!(combined.revision.get(), 10_000);
+    assert_eq!(combined.game.standard_ops.to_string(), capacity);
+    assert_eq!(combined.game.standard_ops_capacity.to_string(), capacity);
+    let sum = format!(
+        "1{}.000000000000000001",
+        "0".repeat(MAX_CANONICAL_BYTES + 3)
+    );
+    assert_eq!(sum.len(), 16_407);
+    assert_eq!(combined.game.combined_ops.to_string(), sum);
+    drop(stream);
+    assert_live_reconnect(server.address, &standard_id, &combined).await;
+    server.stop().await;
+}
+
+fn max_ops_at_9999() -> String {
+    let ten = num_bigint::BigInt::from(10u8);
+    let b = ten.pow(u32::try_from(MAX_CANONICAL_BYTES).unwrap());
+    let whole = (b - 1u8) * 9_999u16 / ten;
+    format!("{whole}.100000000000000001")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retained_max_trust_award_and_memory_allocation_decode_live() {
+    let nines = "9".repeat(MAX_CANONICAL_BYTES);
+    let b = format!("1{}", "0".repeat(MAX_CANONICAL_BYTES));
+    let mut state = retained_computing("2999", "1");
+    state.pro.trust = integral(&nines);
+    let (server, _) = retained_server(&state);
+    let mut stream = TypedViewStream::connect(server.address, None);
+    let (id, initial) = stream.next();
+    assert_eq!(initial, typed_get(server.address).await);
+    assert_eq!(initial.game.trust.to_string(), nines);
+    assert_eq!(
+        post(server.address, command("max-trust-make")).await.status,
+        200
+    );
+    let (_, awarded) = stream.next();
+    assert_eq!(awarded.game.lifetime_clips.to_string(), "3000");
+    assert_eq!(awarded.game.trust.to_string(), b);
+    assert_eq!(awarded.game.next_trust_target.to_string(), "5000");
+    assert_eq!(
+        awarded.game.available_trust.to_string(),
+        format!("{}8", "9".repeat(MAX_CANONICAL_BYTES - 1))
+    );
+    drop(stream);
+    assert_live_reconnect(server.address, &id, &awarded).await;
+    server.stop().await;
+
+    let mut state = retained_computing("2999", "2001");
+    state.pro.memory = integral(&nines);
+    state.pro.trust = state.pro.memory.clone();
+    state.pro.auto_clippers = IntegralAmount::from_i128(200_100);
+    state.pro.auto_clipper_revealed = true;
+    let (server, clock) = retained_server(&state);
+    let mut stream = TypedViewStream::connect(server.address, None);
+    let (id, initial) = stream.next();
+    assert_eq!(initial, typed_get(server.address).await);
+    assert_eq!(initial.game.memory.to_string(), nines);
+    assert_eq!(initial.game.available_trust.to_string(), "0");
+    tick_to(&server, &clock, 1).await;
+    let (award_id, awarded) = stream.next();
+    assert_eq!(awarded.game.lifetime_clips.to_string(), "5000");
+    assert_eq!(
+        awarded.game.trust.to_string(),
+        format!("1{}1", "0".repeat(MAX_CANONICAL_BYTES - 1))
+    );
+    assert_eq!(awarded.game.available_trust.to_string(), "1");
+    assert_eq!(awarded.game.next_trust_target.to_string(), "8000");
+    assert_live_reconnect(server.address, &id, &awarded).await;
+    let response = post(
+        server.address,
+        br#"{"command_id":"max-memory","type":"add_memory","arguments":{}}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    let (_, allocated) = stream.next();
+    assert_eq!(allocated.revision.get(), 2);
+    assert_eq!(allocated.game.processors.to_string(), "1");
+    assert_eq!(allocated.game.available_trust.to_string(), "0");
+    assert_eq!(allocated.game.memory.to_string(), b);
+    assert_eq!(
+        allocated.game.standard_ops_capacity.to_string(),
+        format!("{b}000")
+    );
+    assert_eq!(allocated.game.standard_ops.to_string(), "0.1");
+    drop(stream);
+    assert_live_reconnect(server.address, &award_id, &allocated).await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retained_large_trust_cursor_and_available_trust_decode_live() {
+    // This frame carries three wide C01 values, a wide award, and up to
+    // three ordinary-bound M1 ledgers. Give only this fixture their budget.
+    let limit = 7 * (MAX_CANONICAL_BYTES + 1) + 2 * 1024;
+    let zeros = "0".repeat(MAX_CANONICAL_BYTES - 1);
+    let prior = format!("7{}", "9".repeat(MAX_CANONICAL_BYTES - 1));
+    let mut state = retained_computing(&prior, "1");
+    state.pro.trust = integral(&"9".repeat(MAX_CANONICAL_BYTES));
+    state.pro.memory = IntegralAmount::from_i128(0);
+    state.pro.processors = IntegralAmount::from_i128(0);
+    state.pro.trust_target_predecessor = integral(&format!("7{zeros}"));
+    state.pro.next_trust_target = integral(&format!("8{zeros}"));
+    let (server, _) = retained_server(&state);
+    let mut stream = TypedViewStream::connect_with_limit(server.address, None, limit);
+    let (id, initial) = stream.next();
+    assert_eq!(initial, typed_get(server.address).await);
+    assert_eq!(
+        post(server.address, command("max-cursor-make"))
+            .await
+            .status,
+        200
+    );
+    let (_, awarded) = stream.next();
+    assert_eq!(awarded.game.lifetime_clips.to_string(), format!("8{zeros}"));
+    assert_eq!(
+        awarded.game.next_trust_target.to_string(),
+        format!("15{zeros}")
+    );
+    assert_eq!(awarded.game.trust.to_string(), format!("10{zeros}"));
+    assert_eq!(
+        awarded.game.available_trust.amount(),
+        awarded.game.trust.amount()
+    );
+    drop(stream);
+    assert_eq!(typed_get(server.address).await, awarded);
+    let (_, reconnected) =
+        TypedViewStream::connect_with_limit(server.address, Some(&id), limit).next();
+    assert_eq!(reconnected, awarded);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_c01_amount_guards_remain_field_local_and_canonical() {
+    let (server, _) = retained_server(&retained_computing("2000", "0"));
+    let baseline = get(server.address).await.json();
+    for (field, limit) in [
+        ("trust", 16_385),
+        ("available_trust", 16_385),
+        ("next_trust_target", 16_399),
+        ("memory", 16_385),
+        ("standard_ops_capacity", 16_388),
+        ("standard_ops", 16_406),
+        ("combined_ops", 16_407),
+        ("processors", 16_384),
+        ("temporary_ops", 16_384),
+    ] {
+        let mut view = baseline.clone();
+        view["game"][field] = json!("9".repeat(limit));
+        assert!(
+            serde_json::from_value::<GameView>(view.clone()).is_ok(),
+            "{field}"
+        );
+        for invalid in ["9".repeat(limit + 1), "01".to_owned(), "1.0".to_owned()] {
+            view["game"][field] = json!(invalid);
+            assert!(
+                serde_json::from_value::<GameView>(view.clone()).is_err(),
+                "{field}"
+            );
+        }
+    }
     server.stop().await;
 }

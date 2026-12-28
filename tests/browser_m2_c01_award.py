@@ -34,6 +34,10 @@ RESOURCE_FIELDS = {
 UNLOCKED = {"computing_hidden": False, "projects_hidden": False}
 
 
+def trust_announcement(target: int) -> str:
+    return f"Trust target {target} reached: +1 Trust; Processor/Memory capacity increased."
+
+
 def resources_match(dom: dict[str, Any], game: dict[str, Any]) -> bool:
     return (dom.get("viewState") == "ready" and not dom["computingHidden"] and
             all(dom[field] == game[key] for key, field in RESOURCE_FIELDS.items()))
@@ -78,22 +82,15 @@ def close_page(browser: Any, page: Any, target: str) -> None:
     page.close()
 
 
-def seed_large_checkpoint(database: Path, target_index: int, predecessor: int, target: int) -> None:
-    # Edit only this case's stopped, server-created V4 row. This is valid retained
-    # state, not a claim that current fresh gameplay can produce so many clips.
+def seed_retained_checkpoint(database: Path, changes: dict[str, Any]) -> None:
+    # Only retained tests call this on their own stopped, server-created V4 row.
     with closing(sqlite3.connect(database)) as connection, connection:
         row = connection.execute(
             "SELECT payload, checksum FROM game_snapshot WHERE slot = 'default'"
         ).fetchone()
         assert row is not None and sha256(row[0].encode()).hexdigest() == row[1]
         snapshot = api.checked_json(row[0].encode())
-        prior = str(target - 1)
-        snapshot["pro"].update(
-            lifetime_clips=prior, unused_clips=prior, unsold_clips="0", clips_sold=prior,
-            wire="1", trust=str(target_index - 2), next_trust_target=str(target),
-            trust_target_predecessor=str(predecessor), standard_ops="2000",
-            temporary_ops="0.000000000000000001",
-        )
+        snapshot["pro"].update(changes)
         payload = json.dumps(snapshot, separators=(",", ":"))
         connection.execute(
             "UPDATE game_snapshot SET payload = ?, checksum = ? WHERE slot = 'default'",
@@ -113,10 +110,16 @@ def large_get(agent: api.Client) -> tuple[dict[str, Any], int]:
 def run_large_award(m1: Any, unlock: Any, binary: Path, case: dict[str, Any],
                     target_index: int, predecessor: int, target: int) -> dict[str, Any]:
     browser, state = case["browser"], case["state"]
-    seed_large_checkpoint(case["database"], target_index, predecessor, target)
+    prior = str(target - 1)
+    seed_retained_checkpoint(case["database"], {
+        "lifetime_clips": prior, "unused_clips": prior, "unsold_clips": "0", "clips_sold": prior,
+        "wire": "1", "trust": str(target_index - 2), "next_trust_target": str(target),
+        "trust_target_predecessor": str(predecessor), "standard_ops": "2000",
+        "temporary_ops": "0.000000000000000001",
+    })
     pre_saved = stored.read_snapshot(case["database"], availability_values=UNLOCKED)["pro"]
     backend = restart_backend(binary, case, "large-before-award")
-    message = f"Trust target {target} reached: +1 Trust; Processor/Memory capacity increased."
+    message = trust_announcement(target)
     with closing(api.Client(case["port"])) as agent:
         before, before_bytes = large_get(agent)
         prior_game = before["game"]
@@ -239,6 +242,206 @@ def run_large_award(m1: Any, unlock: Any, binary: Path, case: dict[str, Any],
     }
 
 
+def run_retained_catch_up(m1: Any, unlock: Any, binary: Path, case: dict[str, Any]) -> dict[str, Any]:
+    # As in the controlled two-target writer test, one real AutoClipper tick
+    # consumes the entire retained spool. Here it traverses all four named targets.
+    seed_retained_checkpoint(case["database"], {
+        "lifetime_clips": "2999", "unused_clips": "2999", "unsold_clips": "0",
+        "clips_sold": "2999", "wire": "10001", "trust": "2", "next_trust_target": "3000",
+        "trust_target_predecessor": "2000", "processors": "1", "memory": "1",
+        "creativity_speed": "1", "standard_ops": "1000", "temporary_ops": "0",
+        "auto_clipper_revealed": True, "auto_clippers": "1000100",
+        "console_messages": ["", "", "", "", unlock.ANNOUNCEMENT],
+    })
+    before = stored.read_snapshot(case["database"], availability_values=UNLOCKED)
+    targets = [3000, 5000, 8000, 13000]
+    messages = [trust_announcement(target) for target in targets]
+    expected = {
+        **before["pro"], "lifetime_clips": "13000", "wire": "0", "trust": "6",
+        "available_trust": "4", "next_trust_target": "21000", "standard_ops_capacity": "1000",
+        "console_messages": before["pro"]["console_messages"][4:] + messages,
+    }
+
+    def verify(view: dict[str, Any]) -> None:
+        assert_resources(view["game"], expected)
+        assert_view_ops(view, Decimal("1000"))
+        assert view["clock"]["update_count"] > before["clock"]["update_count"]
+
+    def observe_page(view: dict[str, Any], description: str) -> dict[str, Any]:
+        dom = unlock.wait_dom(m1, page, lambda value:
+            resources_match(value, expected) and value["runId"] == view["run_id"] and
+            int(value["revision"]) >= view["revision"], description)
+        assert_dom_ops(dom, Decimal("1000"))
+        return dom
+
+    backend = restart_backend(binary, case, "retained-before-catch-up")
+    browser = case["browser"]
+    page, _, target = browser.new_page("/")
+    with closing(api.Client(case["port"])) as agent:
+        caught = unlock.wait_current(m1, agent, lambda view: view["game"]["lifetime_clips"] == "13000",
+                                     "real tick crosses four retained Trust targets", timeout=10)
+        verify(caught)
+        with closing(api.SseClient(case["port"])) as stream:
+            frame = stream.read_event()
+            assert frame is not None and frame["run_id"] == caught["run_id"]
+            verify(frame)
+            later_tick = stream.next_revision(frame["revision"] + 1)
+            verify(later_tick)
+        dom = observe_page(frame, "native page renders all caught-up announcements in order")
+        command_id = "retained-catch-up-continuation"
+        receipt = unlock.public(agent, "raise_price", command_id)
+        after_command = unlock.current(agent)
+        replay = unlock.public(agent, "raise_price", command_id)
+        assert replay == receipt
+        after_retry = unlock.current(agent)
+        assert after_retry["game"]["price_per_clip"] == after_command["game"]["price_per_clip"]
+        verify(after_retry)
+    close_page(browser, page, target)
+    backend.stop()
+    saved = stored.read_snapshot(case["database"], availability_values=UNLOCKED)
+    assert saved["pro"]["trust_target_predecessor"] == "13000"
+    assert saved["pro"]["creativity_speed"] == before["pro"]["creativity_speed"]
+    assert saved["pro"]["console_messages"] == expected["console_messages"]
+    for field in set(RESOURCE_FIELDS) & saved["pro"].keys():
+        assert saved["pro"][field] == expected[field], field
+
+    replacement = restart_backend(binary, case, "retained-after-catch-up")
+    with closing(api.Client(case["port"])) as agent:
+        recovered = unlock.current(agent)
+        assert recovered["run_id"] != frame["run_id"] and recovered["revision"] >= saved["revision"]
+        verify(recovered)
+        last_event_id = f"{later_tick['run_id']}:{later_tick['revision']}"
+        with closing(api.SseClient(case["port"], last_event_id)) as stream:
+            reconnected = stream.read_event()
+            assert reconnected is not None and reconnected["run_id"] == recovered["run_id"]
+            verify(reconnected)
+        page, _, target = browser.new_page("/")
+        restored_dom = observe_page(reconnected, "native recovery does not repeat caught-up awards")
+        close_page(browser, page, target)
+    replacement.stop()
+    return {
+        "source": "retained V4 fixture; not the fresh playable run",
+        "checkpoint": {"revision": before["revision"], "lifetime": "2999", "wire": "10001",
+                       "trust": "2", "target": "3000", "predecessor": "2000", "autoClippers": "1000100"},
+        "targets": targets, "messagesInOrder": messages, "get": caught, "sse": frame,
+        "nativeDomRevision": dom["revision"], "laterTickRevision": later_tick["revision"],
+        "sameKeyRetry": replay, "afterRetry": after_retry,
+        "savedRevision": saved["revision"], "savedPredecessor": saved["pro"]["trust_target_predecessor"],
+        "oldRunLastEventId": last_event_id, "recoveredGet": recovered, "reconnectedSse": reconnected,
+        "recoveredDomRevision": restored_dom["revision"],
+    }
+
+
+def run_live_width_allocations(m1: Any, unlock: Any, binary: Path,
+                               case: dict[str, Any]) -> dict[str, Any]:
+    """Retained V4 live Views only: neither post-growth state is a reload claim."""
+    browser, state = case["browser"], case["state"]
+    nines = "9" * 16_384
+    limit = "1" + "0" * 16_384
+    next_two_trust = "1" + "0" * 16_383 + "1"
+    result = {}
+    for two_awards in (False, True):
+        kind = "add_memory" if two_awards else "make_paperclip"
+        seed_retained_checkpoint(case["database"], {
+            "lifetime_clips": "2999", "unused_clips": "2999", "unsold_clips": "0",
+            "clips_sold": "2999", "wire": "2001" if two_awards else "1", "trust": nines,
+            "next_trust_target": "3000", "trust_target_predecessor": "2000", "processors": "1",
+            "memory": nines if two_awards else "1", "creativity_speed": "1",
+            "standard_ops": "0", "temporary_ops": "0", "auto_clipper_revealed": True,
+            "auto_clippers": "200100" if two_awards else "0", "auto_clipper_cost": "5",
+            "auto_clipper_rate": "0", "auto_clipper_production_accumulator": "0",
+            "console_messages": ["", "", "", "", unlock.ANNOUNCEMENT],
+        })
+        backend = restart_backend(binary, case, f"live-width-{kind}")
+        with closing(api.Client(case["port"])) as agent:
+            if two_awards:
+                before = unlock.wait_current(m1, agent,
+                    lambda view: view["game"]["lifetime_clips"] == "5000", "two real Trust awards")
+                assert before["game"]["trust"] == next_two_trust
+                assert before["game"]["available_trust"] == "1"
+                assert before["game"]["console_messages"][-2:] == [
+                    trust_announcement(3000), trust_announcement(5000)]
+                assert before["game"]["memory"] == nines
+            else:
+                before, _ = large_get(agent)
+                assert before["game"]["trust"] == nines and before["game"]["lifetime_clips"] == "2999"
+            expected = {**before["game"], **({
+                "memory": limit, "standard_ops_capacity": limit + "000", "available_trust": "0",
+                "console_messages": before["game"]["console_messages"][1:] +
+                ["Memory added, max operations increased."],
+            } if two_awards else {
+                "lifetime_clips": "3000", "wire": "0", "trust": limit,
+                "available_trust": "9" * 16_383 + "8", "next_trust_target": "5000",
+                "console_messages": before["game"]["console_messages"][1:] + [trust_announcement(3000)],
+            })}
+            # Run the native action while the bootstrap GET is still held, so
+            # both initial and updated DOM come from the real server stream.
+            state.hold_next_get = True
+            state.get_captured.clear()
+            state.get_release.clear()
+            try:
+                page, _, target = browser.new_page("/")
+                assert state.get_captured.wait(8)
+                initial = unlock.wait_dom(m1, page, lambda value: resources_match(value, before["game"]),
+                                          f"live-width native {kind} SSE baseline")
+                if two_awards:
+                    count = len(state.command_records)
+                    page.call("Page.bringToFront")
+                    page.evaluate("document.getElementById('add-memory').focus()")
+                    page.press("Space")
+                    record = m1.wait_commands(state, count + 1)[-1]
+                    m1.exact_command(record, kind)
+                    receipt = m1.wait_for(lambda: record.get("response_body"),
+                        lambda value: isinstance(value, dict), "real native max Memory response")
+                    assert receipt == record["response_body"]
+                    assert record["forwarded"] == 1 and record["response_status"] == 200
+                    assert receipt["status"] == "applied"
+                else:
+                    receipt = unlock.native_make(m1, page, state)["response_body"]
+                updated = unlock.wait_dom(m1, page, lambda value: resources_match(value, expected) and
+                                          int(value["revision"]) >= receipt["revision"],
+                                          f"live-width native {kind} SSE update")
+                assert initial["runId"] == updated["runId"] == before["run_id"]
+                assert state.get_record is not None and not state.get_record["delivered"]
+            finally:
+                state.get_release.set()
+            after, _ = large_get(agent)
+            assert_resources(after["game"], expected)
+            last_event_id = f"{initial['runId']}:{initial['revision']}"
+            with closing(api.SseClient(case["port"], last_event_id)) as stream:
+                reconnected = stream.read_event()
+                assert reconnected is not None and reconnected["run_id"] == before["run_id"]
+                assert reconnected["revision"] >= receipt["revision"]
+                assert_resources(reconnected["game"], expected)
+            close_page(browser, page, target)
+
+            # Hold SSE before its headers to prove native GET bootstrap of the
+            # same live width, independent of the active connection above.
+            state.hold_first_stream = True
+            state.first_stream_captured.clear()
+            state.first_stream_release.clear()
+            try:
+                page, _, target = browser.new_page("/")
+                assert state.first_stream_captured.wait(8)
+                reopened = unlock.wait_dom(m1, page, lambda value: resources_match(value, expected),
+                                           f"live-width native {kind} GET bootstrap")
+                assert reopened["runId"] == before["run_id"]
+            finally:
+                state.first_stream_release.set()
+            close_page(browser, page, target)
+        result[kind] = {
+            "runId": before["run_id"], "nativeInitialRevision": initial["revision"],
+            "receiptRevision": receipt["revision"], "nativeSseRevision": updated["revision"],
+            "getRevision": after["revision"], "reconnectLastEventId": last_event_id,
+            "reconnectRevision": reconnected["revision"], "nativeGetRevision": reopened["revision"],
+            "trustDigits": len(expected["trust"]), "memoryDigits": len(expected["memory"]),
+            "capacityDigits": len(expected["standard_ops_capacity"]),
+            "nextTarget": expected["next_trust_target"],
+        }
+        backend.stop()
+    return result
+
+
 def check_award_decoder_boundary(page: Any, fresh: dict[str, Any]) -> list[int]:
     # Exercise the production decoder inside Chrome without claiming a restart
     # through the separate snapshot Amount limit.
@@ -274,7 +477,19 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
         state = case["state"]
         agent: api.Client = case["client"]
         started = time.monotonic()
+        trace = []
+
+        def applied(kind: str, command_id: str) -> None:
+            receipt = unlock.public(agent, kind, command_id)
+            trace.append({"source": "agent", "type": kind, "arguments": {},
+                          "commandId": command_id, "httpStatus": 200, "receipt": receipt})
+
+        def native(record: dict[str, Any]) -> None:
+            trace.append({"source": "native", "request": record["json"],
+                          "httpStatus": record["response_status"], "receipt": record["response_body"]})
+
         fresh = unlock.current(agent)
+        assert fresh["game"]["lifetime_clips"] == "0" and fresh["game"]["wire"] == "1000"
         decoder_award_digits = check_award_decoder_boundary(page, fresh)
         assert fresh["game"]["computing_hidden"] is True
         assert fresh["game"]["available_trust"] == "0"
@@ -296,15 +511,20 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
 
         # Reach 2,000 exactly through public production/sales, just as #42 did.
         # Price buys never grant Trust or Ops; only actual clip counts cross 1,000.
-        unlock.makes(agent, "award-initial-spool", 1000)
+        trace.append(unlock.makes(agent, "award-initial-spool", 1000))
         for index in range(21):
-            unlock.public(agent, "lower_price", f"award-initial-price-{index}")
-        unlock.wait_current(m1, agent, lambda view: Decimal(view["game"]["funds"]) >= Decimal("26") and
-                            view["game"]["computing_hidden"] is True, "award real funded pre-unlock stock")
-        unlock.public(agent, "buy_wire", "award-first-replacement-wire")
-        unlock.makes(agent, "award-second-spool", 999)
-        assert unlock.current(agent)["game"]["lifetime_clips"] == "1999"
+            applied("lower_price", f"award-initial-price-{index}")
+        funded = unlock.wait_current(m1, agent, lambda view: Decimal(view["game"]["funds"]) >= Decimal("26") and
+                                     view["game"]["computing_hidden"] is True, "award real funded pre-unlock stock")
+        trace.append({"observe": "sales funded wire", "view": funded})
+        applied("buy_wire", "award-first-replacement-wire")
+        trace.append(unlock.makes(agent, "award-second-spool", 999))
+        locked = unlock.current(agent)
+        assert locked["game"]["lifetime_clips"] == "1999"
+        assert locked["game"]["computing_hidden"] is True and locked["game"]["wire"] == "1"
+        trace.append({"observe": "locked at 1999", "view": locked})
         native_unlock = unlock.native_make(m1, page, state)
+        native(native_unlock)
         two_thousand = unlock.wait_current(m1, agent, lambda view:
             view["game"]["lifetime_clips"] == "2000" and not view["game"]["computing_hidden"],
             "native production unlock before allocation")
@@ -318,6 +538,7 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
                                        not value["computingHidden"] and value["availableTrust"] == "0",
                                        "actual native 2000 unlock before first Trust award")
 
+        trace.append({"observe": "unlocked at 2000", "view": two_thousand})
         allocation_evidence = []
 
         def native_allocate(kind: str, button_id: str, key: str, label: str,
@@ -416,6 +637,8 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
                 "combinedOpsAtSseRevision": frame["game"]["combined_ops"],
                 "onlineOpsVerifiedAgainstSerializedRevisions": True,
             })
+            native(record)
+            trace.append({"observe": kind, "view": after_get})
             return record
 
         def cross(target: int, successor: int, trust: str, processors: str, memory: str) -> dict[str, Any]:
@@ -426,14 +649,15 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
             assert remaining >= 1, (target, before["game"])
             purchases = 0
             while int(before["game"]["wire"]) < remaining:
-                unlock.wait_current(m1, agent, lambda view:
+                funded = unlock.wait_current(m1, agent, lambda view:
                     Decimal(view["game"]["funds"]) >= Decimal(view["game"]["wire_quote"]),
                     f"real Funds cover spool {purchases + 1} before {target}")
-                unlock.public(agent, "buy_wire", f"award-wire-{target}-{purchases}")
+                trace.append({"observe": "sales funded wire", "view": funded})
+                applied("buy_wire", f"award-wire-{target}-{purchases}")
                 purchases += 1
                 before = unlock.current(agent)
             assert int(before["game"]["wire"]) >= remaining
-            unlock.makes(agent, f"award-before-{target}", remaining - 1)
+            trace.append(unlock.makes(agent, f"award-before-{target}", remaining - 1))
             prior = unlock.current(agent)
             assert prior["game"]["lifetime_clips"] == str(target - 1)
             assert prior["game"]["next_trust_target"] == str(target)
@@ -445,7 +669,7 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
             revision = record["response_body"]["revision"]
             frame = stream.next_revision(revision)
             game = frame["game"]
-            message = f"Trust target {target} reached: +1 Trust; Processor/Memory capacity increased."
+            message = trust_announcement(target)
             assert game["lifetime_clips"] == str(target)
             assert (game["trust"], game["available_trust"]) == (trust, "1")
             assert (game["processors"], game["memory"]) == (processors, memory)
@@ -465,7 +689,14 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
                                 ("temporary_ops", "temporaryOps"),
                                 ("standard_ops_capacity", "standardOpsCapacity")):
                 assert dom[name] == game[field], (target, field, name)
-            assert unlock.current(agent)["game"]["console_messages"].count(message) == 1
+            award_get = unlock.current(agent)
+            assert award_get["game"]["console_messages"].count(message) == 1
+            assert_resources(award_get["game"], game)
+            assert dom["consoleMessages"] == game["console_messages"]
+            assert dom["runId"] == frame["run_id"] == award_get["run_id"]
+            native(record)
+            trace.append({"observe": "trust award", "target": target, "get": award_get,
+                          "sse": frame, "domRevision": dom["revision"]})
             stream.close()
             return {"request": record["json"], "response": record["response_body"],
                     "message": message, "sse": frame, "dom": dom, "target": target}
@@ -505,6 +736,13 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
         }, separators=(",", ":")).encode())
         full = api.checked_json(full_raw)
         assert full_status == 422 and full["reason"] == "trust_capacity_full", full
+        for request, status, receipt in (
+            (p_record["json"], same_status, same),
+            (conflict_payload, conflict_status, conflict),
+            ({"command_id": "award-capacity-rejection", "type": "add_processor", "arguments": {}},
+             full_status, full),
+        ):
+            trace.append({"source": "agent", "request": request, "httpStatus": status, "receipt": receipt})
 
         second = cross(5000, 8000, "4", "2", "1")
         crossing_sse = second["sse"]
@@ -527,6 +765,14 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
         assert page_m["standardOps"] == page_m["combinedOps"] and page_m["temporaryOps"] == "0"
         assert page_m["focus"] == "add-memory"
 
+        # Obtain an actual old-run SSE event ID after both allocations.
+        with closing(api.SseClient(case["port"])) as stream:
+            old_frame = stream.read_event()
+            assert old_frame is not None and old_frame["run_id"] == after_m["run_id"]
+            assert old_frame["revision"] >= after_m["revision"]
+            assert_resources(old_frame["game"], crossing_game)
+            assert_view_ops(old_frame, min(Decimal("2000"), Decimal(crossing_game["standard_ops"]) +
+                                          Decimal(old_frame["revision"] - after_m["revision"]) / 5))
         # Real graceful-stop commit, no offline progress, and actual process restart.
         agent.close()
         old_backend = case["backendOwner"]
@@ -544,7 +790,6 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
             Decimal(saved["clock"]["update_count"] - after_m["clock"]["update_count"]) / 5)
         assert pro["lifetime_clips"] == "5000"
         assert pro["console_messages"].count(expected_announcement) == 1
-        close_page(browser, observer, observer_target)
         replacement = restart_backend(binary, case, "award-restart")
         agent = api.Client(case["port"])
         recovered = unlock.current(agent)
@@ -559,18 +804,48 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
                        Decimal(update - saved["clock"]["update_count"]) / 5)
 
         assert_view_ops(recovered, restored_ops(recovered["clock"]["update_count"]))
-        page.call("Page.reload", {"ignoreCache": True})
-        recovered_dom = unlock.wait_dom(m1, page, lambda value: value.get("runId") == recovered["run_id"] and
-                                        value["trust"] == "4" and value["nextTrustTarget"] == "8000",
-                                        "native refreshed recovered Trust/allocation", timeout=15)
+        last_event_id = f"{old_frame['run_id']}:{old_frame['revision']}"
+        with closing(api.SseClient(case["port"], last_event_id)) as stream:
+            reconnected = stream.read_event()
+            assert reconnected is not None and reconnected["run_id"] == recovered["run_id"]
+            assert reconnected["revision"] >= recovered["revision"] >= saved["revision"]
+            assert_resources(reconnected["game"], recovered["game"])
+            assert_view_ops(reconnected, restored_ops(reconnected["clock"]["update_count"]))
+        trace.append({"observe": "restart and old-run reconnect", "savedRevision": saved["revision"],
+                      "oldRunLastEventId": last_event_id, "get": recovered, "sse": reconnected})
+        page.call("Page.reload", {"ignoreCache": True,
+                                  "scriptToEvaluateOnLoad": "window.c01Reloaded = true;"})
+
+        def refreshed_dom() -> dict[str, Any]:
+            # The old document can be destroyed before the new DOM is ready.
+            if not page.evaluate("window.c01Reloaded === true && document.readyState !== 'loading'"):
+                return {}
+            return m1.dom_state(page)
+
+        recovered_dom = m1.wait_for(refreshed_dom, lambda value: value.get("runId") == recovered["run_id"] and
+                                    value["trust"] == "4" and value["nextTrustTarget"] == "8000",
+                                    "native refreshed recovered Trust/allocation", timeout=15)
+        assert resources_match(recovered_dom, recovered["game"])
         assert recovered_dom["consoleMessages"].count(expected_announcement) == 1
         assert recovered_dom["standardOpsCapacity"] == "2000"
         restored_offset = recovered["revision"] - recovered["clock"]["update_count"]
         assert_dom_ops(recovered_dom, restored_ops(int(recovered_dom["revision"]) - restored_offset))
-        unlock.public(agent, "raise_price", "award-post-recovery-continuation")
+        observer_recovered = unlock.wait_dom(m1, observer, lambda value:
+            value.get("runId") == recovered["run_id"] and resources_match(value, recovered["game"]),
+            "unrefreshed second context adopts new run", timeout=15)
+        assert_dom_ops(observer_recovered,
+                       restored_ops(int(observer_recovered["revision"]) - restored_offset))
+        trace.append({"observe": "refresh and two-page convergence", "runId": recovered["run_id"],
+                      "refreshedDomRevision": recovered_dom["revision"],
+                      "unrefreshedDomRevision": observer_recovered["revision"]})
+        applied("raise_price", "award-post-recovery-continuation")
         continued = unlock.current(agent)
+        assert continued["game"]["price_per_clip"] == "0.05"
         assert continued["game"]["console_messages"].count(expected_announcement) == 1
         assert continued["game"]["trust"] == "4" and continued["game"]["next_trust_target"] == "8000"
+        assert_resources(continued["game"], recovered["game"])
+        assert_view_ops(continued, restored_ops(continued["clock"]["update_count"]))
+        close_page(browser, observer, observer_target)
         agent.close()
         replacement.stop()
         final_saved = stored.read_snapshot(case["database"], availability_values={
@@ -581,6 +856,18 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
         assert Decimal(final_saved["pro"]["standard_ops"]) == restored_ops(final_saved["clock"]["update_count"])
         assert final_saved["pro"]["console_messages"].count(expected_announcement) == 1
         close_page(browser, page, target)
+
+        playable = {
+            "source": "fresh real backend; no fixture, debug endpoint or state injection",
+            "initialAuthoritativeView": fresh, "finalAuthoritativeView": continued,
+            "finalSavedContinuation": {
+                "revision": final_saved["revision"], "clock": final_saved["clock"],
+                "trustTargetPredecessor": final_saved["pro"]["trust_target_predecessor"],
+                "creativitySpeed": final_saved["pro"]["creativity_speed"],
+                "standardOps": final_saved["pro"]["standard_ops"],
+            },
+            "operationTrace": trace,
+        }
 
         # A real 1000*F_n cursor. Four 4183-digit View amounts exceed the old
         # 16 KiB GET limit well below the per-Amount decoder boundary.
@@ -593,6 +880,8 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
         with localcontext() as exact_ledgers:
             exact_ledgers.prec = len(str(large_target)) + 18
             large = run_large_award(m1, unlock, binary, case, target_index, predecessor, large_target)
+        retained_catch_up = run_retained_catch_up(m1, unlock, binary, case)
+        live_width_allocations = run_live_width_allocations(m1, unlock, binary, case)
         result = {
             "status": "pass", "publicStateInjection": False,
             "freshLocked": {"native": locked_dom["computingHidden"], "capacity": "1000"},
@@ -620,6 +909,8 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
         "playedTargets": [first["target"], second["target"]],
         "decoderAwardTargetDigits": decoder_award_digits,
         "allocationPending": allocation_evidence, "largeAward": large,
+        "playable": playable, "retainedCatchUp": retained_catch_up,
+        "liveWidthAllocations": live_width_allocations,
         "chromeExit": case["chromeExit"], "backendExit": case["backendExit"],
     }
     print("NATIVE_M2_C01_AWARD_EVIDENCE=" + json.dumps(evidence, separators=(",", ":")), flush=True)
