@@ -8,7 +8,7 @@ use std::error::Error;
 use std::fmt;
 use std::ops::{Add, Sub};
 
-const FRACTION_DIGITS: usize = 18;
+pub(crate) const FRACTION_DIGITS: usize = 18;
 pub(crate) const MAX_CANONICAL_BYTES: usize = 16 * 1024;
 pub const MAX_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
 
@@ -67,7 +67,14 @@ impl Amount {
     }
 
     pub fn parse(text: &str) -> Result<Self, AmountParseError> {
-        if text.len() > MAX_CANONICAL_BYTES {
+        Self::parse_with_byte_limit(text, MAX_CANONICAL_BYTES)
+    }
+
+    pub(crate) fn parse_with_byte_limit(
+        text: &str,
+        byte_limit: usize,
+    ) -> Result<Self, AmountParseError> {
+        if text.len() > byte_limit {
             return Err(AmountParseError::ResourceLimit);
         }
         if text.is_empty() || !text.is_ascii() {
