@@ -360,7 +360,9 @@ class Browser:
         self.pages.append(page)
         page.call("Page.enable")
         page.call("Runtime.enable")
-        page.call("Network.enable", {"maxTotalBufferSize": 2_000_000, "maxResourceBufferSize": 256_000})
+        # The tests observe SSE through the page and proxy. Subscribing to
+        # Network events also queues a CDP copy of every View while this socket
+        # is only drained during commands, including on long-idle pages.
         page.call("Page.bringToFront")
         wait_for(lambda: page.evaluate("""({
             url: document.URL,
@@ -3719,7 +3721,6 @@ def physical_reconnect_page(browser: Browser, origin: str) -> Cdp:
     browser.pages.append(page)
     page.call("Page.enable")
     page.call("Runtime.enable")
-    page.call("Network.enable", {"maxTotalBufferSize": 2_000_000, "maxResourceBufferSize": 256_000})
     # Observation only. Reflect constructs and returns the actual native EventSource.
     # No synthetic event, dispatchEvent, EventSource replacement or client label rewrite.
     page.call("Page.addScriptToEvaluateOnNewDocument", {"source": r"""
