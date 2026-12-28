@@ -113,8 +113,15 @@ def run_large_award(m1: Any, unlock: Any, binary: Path, case: dict[str, Any],
         for field in ("processors", "memory", "standard_ops", "temporary_ops"):
             assert prior_game[field] == pre_saved[field], field
 
-        # Render a real oversized SSE baseline with the actual browser GET
-        # still withheld. Release that unmodified pre-award GET before making.
+        expected = {
+            **prior_game, "wire": "0", "lifetime_clips": str(target),
+            "trust": str(target_index - 1),
+            "available_trust": str(target_index - 5),
+            "next_trust_target": str(target + predecessor),
+            "console_messages": prior_game["console_messages"][1:] + [message],
+        }
+        # Keep the real bootstrap GET held across the crossing: both the
+        # initial View and the new announcement must arrive on native SSE.
         state.hold_next_get = True
         state.get_captured.clear()
         state.get_release.clear()
@@ -124,31 +131,24 @@ def run_large_award(m1: Any, unlock: Any, binary: Path, case: dict[str, Any],
             baseline_dom = unlock.wait_dom(m1, page, lambda value: resources_match(value, prior_game),
                                            "large real SSE baseline without GET")
             assert baseline_dom["runId"] == before["run_id"]
+            receipt = unlock.native_make(m1, page, state)["response_body"]
+            applied_dom = unlock.wait_dom(m1, page, lambda value:
+                resources_match(value, expected) and int(value["revision"]) >= receipt["revision"],
+                "large exact Trust announcement through native SSE")
+            assert applied_dom["runId"] == before["run_id"]
+            assert applied_dom["headlineTooltip"] == str(target)
             assert state.get_record is not None and not state.get_record["delivered"]
         finally:
             state.get_release.set()
 
+        # Sample an independent Agent subscription after the receipt rather
+        # than buffering idle tick Views during the Chrome interaction.
         with closing(api.SseClient(case["port"])) as stream:
-            initial = stream.read_event()
-            assert initial is not None and initial["run_id"] == before["run_id"]
-            assert_resources(initial["game"], prior_game)
-            receipt = unlock.native_make(m1, page, state)["response_body"]
-            frame = stream.next_revision(receipt["revision"])
+            frame = stream.read_event()
+            assert frame is not None and frame["revision"] >= receipt["revision"]
         assert frame["run_id"] == before["run_id"]
-        expected = {
-            **prior_game, "wire": "0", "lifetime_clips": str(target),
-            "trust": str(target_index - 1),
-            "available_trust": str(target_index - 5),
-            "next_trust_target": str(target + predecessor),
-            "console_messages": prior_game["console_messages"][1:] + [message],
-        }
         assert_resources(frame["game"], expected)
         assert frame["game"]["console_messages"].count(message) == 1
-        applied_dom = unlock.wait_dom(m1, page, lambda value:
-            resources_match(value, expected) and int(value["revision"]) >= receipt["revision"],
-            "large exact Trust announcement through native SSE")
-        assert applied_dom["runId"] == frame["run_id"]
-        assert applied_dom["headlineTooltip"] == str(target)
         after, after_bytes = large_get(agent)
         assert after["run_id"] == before["run_id"] and after["revision"] >= receipt["revision"]
         assert_resources(after["game"], expected)
@@ -202,7 +202,7 @@ def run_large_award(m1: Any, unlock: Any, binary: Path, case: dict[str, Any],
         "awardRevision": receipt["revision"], "sseRevision": frame["revision"],
         "domRevision": applied_dom["revision"], "recoveredGetDomRevision": recovered_dom["revision"],
         "savedRevision": saved["revision"], "reconnectedSseRevision": reconnected["revision"],
-        "sseOnlyBaseline": True, "getOnlyRecovery": True, "sameOpsAfterRestart": True,
+        "sseOnlyBaselineAndAward": True, "getOnlyRecovery": True, "sameOpsAfterRestart": True,
         "duplicateAnnouncements": 0,
     }
 
