@@ -127,8 +127,14 @@ fn generated_native_and_high_precision_processor_references_replay_on_every_host
         table.relative_error_budget,
         "3.552713678800500929355621338E-15"
     );
-    assert_eq!(table.provenance.generator_sha256, HISTORICAL_GENERATOR_SHA256);
-    assert_eq!(table.provenance.evaluator_sha256, HISTORICAL_EVALUATOR_SHA256);
+    assert_eq!(
+        table.provenance.generator_sha256,
+        HISTORICAL_GENERATOR_SHA256
+    );
+    assert_eq!(
+        table.provenance.evaluator_sha256,
+        HISTORICAL_EVALUATOR_SHA256
+    );
     assert_eq!(table.provenance.requests_sha256, hexdigest(REQUEST_BYTES));
     assert_eq!(
         table.provenance.native_sweep_sha256,

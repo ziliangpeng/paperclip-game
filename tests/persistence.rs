@@ -1313,7 +1313,12 @@ async fn actual_schema_migrations_preserve_processor_allocation_boundaries() {
     let upper_speed = creativity_speed(&allocation_count(&upper)).unwrap();
     assert!(!upper_speed.amount().is_zero());
     let cases = [
-        ("P+1=1", BigInt::from(0u8), 2u8, Ok(NonNegativeAmount::zero())),
+        (
+            "P+1=1",
+            BigInt::from(0u8),
+            2u8,
+            Ok(NonNegativeAmount::zero()),
+        ),
         ("P+1=2", BigInt::from(1u8), 2u8, Ok(p2)),
         ("P+1=U", &upper - 1u8, 2u8, Ok(upper_speed)),
         (
@@ -1328,7 +1333,12 @@ async fn actual_schema_migrations_preserve_processor_allocation_boundaries() {
             1u8,
             Err(EconomyError::ProcessorEvaluatorDomain),
         ),
-        ("P=U and full", upper, 0u8, Err(EconomyError::TrustCapacityFull)),
+        (
+            "P=U and full",
+            upper,
+            0u8,
+            Err(EconomyError::TrustCapacityFull),
+        ),
     ];
     let p = Command::add_processor(CommandId::new(1).unwrap());
     let m = Command::add_memory(CommandId::new(2).unwrap());
@@ -1423,7 +1433,10 @@ async fn actual_schema_migrations_preserve_processor_allocation_boundaries() {
 
             for (command, original) in [(p.clone(), first_p), (m.clone(), first_m)] {
                 let (replay, view) = execute_allocation(&handle, command).await;
-                assert_eq!(replay, original, "same key keeps the first terminal receipt");
+                assert_eq!(
+                    replay, original,
+                    "same key keeps the first terminal receipt"
+                );
                 assert_allocation_state(&view, &expected.pro, revision_offset);
             }
             let fresh_key = Command::add_processor(CommandId::new(3).unwrap());

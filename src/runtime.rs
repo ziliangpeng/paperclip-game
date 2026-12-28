@@ -1288,7 +1288,10 @@ mod tests {
             assert_eq!(ledger.to_string(), "5000");
         }
         assert_eq!(crossed.game.pro.trust.to_string(), "4");
-        assert_eq!(crossed.game.pro.trust_target_predecessor.to_string(), "5000");
+        assert_eq!(
+            crossed.game.pro.trust_target_predecessor.to_string(),
+            "5000"
+        );
         assert_eq!(crossed.game.pro.next_trust_target.to_string(), "8000");
         assert_eq!(crossed.game.pro.processors.to_string(), "2");
         assert_eq!(crossed.game.pro.memory.to_string(), "1");
