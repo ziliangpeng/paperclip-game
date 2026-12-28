@@ -581,7 +581,10 @@ mod tests {
         state.standard_ops = positive("0.000000000000000001");
         state.temporary_ops = positive("1.000000000000000001");
         advance_standard_ops(&mut state).unwrap();
-        assert_eq!(state.standard_ops, positive("9007199254740993.100000000000000001"));
+        assert_eq!(
+            state.standard_ops,
+            positive("9007199254740993.100000000000000001")
+        );
         assert_eq!(state.temporary_ops, positive("1.000000000000000001"));
     }
 
