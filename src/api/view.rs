@@ -79,6 +79,7 @@ pub struct ProductionView {
     pub temporary_ops: NonNegativeAmount,
     #[serde(deserialize_with = "deserialize_combined_ops")]
     pub combined_ops: NonNegativeAmount,
+    #[serde(deserialize_with = "deserialize_standard_ops_capacity")]
     pub standard_ops_capacity: NonNegativeAmount,
     pub computing_hidden: bool,
     pub projects_hidden: bool,
@@ -98,6 +99,20 @@ where
     const MAX_COMBINED_OPS_BYTES: usize = MAX_CANONICAL_BYTES + 1 + 1 + FRACTION_DIGITS;
     let text = String::deserialize(deserializer)?;
     Amount::parse_with_byte_limit(&text, MAX_COMBINED_OPS_BYTES)
+        .map_err(D::Error::custom)?
+        .nonnegative()
+        .map_err(D::Error::custom)
+}
+
+fn deserialize_standard_ops_capacity<'de, D>(deserializer: D) -> Result<NonNegativeAmount, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    // Retained Memory is a nonnegative integer. Multiplication by 1000
+    // appends exactly three digits for positive Memory, with no fraction.
+    const MAX_STANDARD_OPS_CAPACITY_BYTES: usize = MAX_CANONICAL_BYTES + 3;
+    let text = String::deserialize(deserializer)?;
+    Amount::parse_with_byte_limit(&text, MAX_STANDARD_OPS_CAPACITY_BYTES)
         .map_err(D::Error::custom)?
         .nonnegative()
         .map_err(D::Error::custom)

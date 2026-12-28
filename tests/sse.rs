@@ -885,3 +885,67 @@ fn retained_v4_combined_ops_decode_through_get_sse_and_reconnect() {
         server.stop();
     }
 }
+
+#[test]
+fn retained_v4_max_memory_capacity_decodes_through_get_sse_and_reconnect() {
+    let memory = format!("1{}", "0".repeat(16_383));
+    let capacity = format!("{memory}000");
+    assert_eq!(capacity.len(), 16_387);
+    let seed_memory = Amount::parse(&memory).unwrap().integral().unwrap();
+    assert!(Amount::parse(&capacity).is_err());
+    assert!(serde_json::from_value::<NonNegativeAmount>(json!(capacity)).is_err());
+    let server = TestServer::start(move |state| {
+        let clips = NonNegativeAmount::from_i128(2_000).unwrap();
+        state.clock = paperclip_game::game::clock::ClockState::fresh();
+        state.pro.lifetime_clips = clips.clone();
+        state.pro.unsold_clips = clips.clone();
+        state.pro.unused_clips = clips;
+        state.pro.computing_hidden = false;
+        state.pro.projects_hidden = false;
+        state.pro.memory = seed_memory;
+        state.pro.standard_ops = NonNegativeAmount::from_i128(17).unwrap();
+
+        let snapshot = Snapshot::capture(state, 0).unwrap();
+        let bytes = snapshot.to_canonical_bytes().unwrap();
+        let restored = Snapshot::from_canonical_bytes(&bytes).unwrap();
+        assert_eq!(restored, snapshot);
+        *state = restored.restore().unwrap().state;
+    });
+    let assert_capacity = |view: &GameView| {
+        assert_eq!(view.game.memory.to_string(), memory);
+        assert_eq!(view.game.standard_ops_capacity.to_string(), capacity);
+        let ticks = i128::from(view.clock.update_count.get());
+        let ops = Amount::quantize_ratio(&(170 + ticks).into(), &10.into()).unwrap();
+        assert_eq!(view.game.standard_ops.amount(), &ops);
+        assert_eq!(view.game.combined_ops, view.game.standard_ops);
+    };
+    let got = get(server.address);
+    assert_capacity(&got);
+    let too_wide = format!("{capacity}0");
+    let noncanonical = format!("0{memory}");
+    for invalid in [too_wide, noncanonical, "-1000".to_owned()] {
+        let mut malformed = serde_json::to_value(&got).unwrap();
+        malformed["game"]["standard_ops_capacity"] = json!(invalid);
+        assert!(serde_json::from_value::<GameView>(malformed).is_err());
+    }
+
+    let mut stream = SseClient::connect(server.address, None);
+    let initial = stream.next().unwrap();
+    assert_event(&initial);
+    assert_eq!(initial.view.run_id, got.run_id);
+    assert_capacity(&initial.view);
+    let update = stream.next_revision(initial.view.revision.get() + 1);
+    assert_event(&update);
+    assert_capacity(&update.view);
+    assert!(update.view.game.standard_ops > initial.view.game.standard_ops);
+    drop(stream);
+
+    let mut reconnect = SseClient::connect(server.address, Some(&update.id));
+    let baseline = reconnect.next().unwrap();
+    assert_event(&baseline);
+    assert_eq!(baseline.view.run_id, got.run_id);
+    assert!(baseline.view.revision >= update.view.revision);
+    assert_capacity(&baseline.view);
+    drop(reconnect);
+    server.stop();
+}

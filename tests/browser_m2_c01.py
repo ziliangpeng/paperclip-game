@@ -49,11 +49,21 @@ def public(client: api.Client, kind: str, command_id: str) -> dict[str, Any]:
     return body
 
 
-def makes(client: api.Client, label: str, count: int) -> None:
+def makes(client: api.Client, label: str, count: int) -> dict[str, Any]:
+    first_revision = last_revision = None
     for index in range(count):
         status, raw = client.make(f"{label}-{index}")
         body = api.checked_json(raw)
         assert status == 200 and body["status"] == "applied", (label, index, status, body)
+        revision = body["revision"]
+        assert last_revision is None or revision > last_revision
+        if first_revision is None:
+            first_revision = revision
+        last_revision = revision
+    return {"source": "agent", "type": "make_paperclip", "arguments": {},
+            "commandIdPattern": label + "-{index}", "indexStart": 0, "count": count,
+            "httpStatus": 200, "result": "applied", "firstRevision": first_revision,
+            "lastRevision": last_revision}
 
 
 def announcement_count(view: dict[str, Any]) -> int:
