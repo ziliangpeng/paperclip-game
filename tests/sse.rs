@@ -724,6 +724,10 @@ fn computational_unlock_sse_get_and_reconnect_share_one_authoritative_transition
     assert_event(&initial);
     assert_eq!(initial.view.game.lifetime_clips.to_string(), "1999");
     assert!(initial.view.game.computing_hidden && initial.view.game.projects_hidden);
+    assert_eq!(initial.raw["game"]["standard_ops"], "0");
+    assert_eq!(initial.raw["game"]["temporary_ops"], "0");
+    assert_eq!(initial.raw["game"]["combined_ops"], "0");
+    assert_eq!(initial.raw["game"]["standard_ops_capacity"], "1000");
 
     let (status, crossing_revision) = command_receipt(server.address, "m2-c01-sse-crossing");
     assert_eq!(status, 200);
@@ -735,6 +739,17 @@ fn computational_unlock_sse_get_and_reconnect_share_one_authoritative_transition
     assert_eq!(crossing.view.game.trust.to_string(), "2");
     assert_eq!(crossing.view.game.processors.to_string(), "1");
     assert_eq!(crossing.view.game.memory.to_string(), "1");
+    let unlock_update = crossing_revision - 1;
+    let assert_ops = |view: &GameView| {
+        let updates = (view.clock.update_count.get() - unlock_update).min(10_000);
+        let ticks = Amount::from_i128(i128::from(updates));
+        let standard = Amount::from_mantissa(ticks.mantissa() / 10u8);
+        assert_eq!(view.game.standard_ops.amount(), &standard);
+        assert_eq!(view.game.temporary_ops.to_string(), "0");
+        assert_eq!(view.game.combined_ops, view.game.standard_ops);
+        assert_eq!(view.game.standard_ops_capacity.to_string(), "1000");
+    };
+    assert_ops(&crossing.view);
     assert_eq!(
         crossing
             .view
@@ -763,6 +778,8 @@ fn computational_unlock_sse_get_and_reconnect_share_one_authoritative_transition
     assert_eq!(current_get.game.trust, baseline.view.game.trust);
     assert_eq!(current_get.game.processors, baseline.view.game.processors);
     assert_eq!(current_get.game.memory, baseline.view.game.memory);
+    assert_ops(&baseline.view);
+    assert_ops(&current_get);
 
     // The repeat is rejected at empty Wire and cannot partially mutate or announce.
     let repeat = command_receipt(server.address, "m2-c01-sse-repeat");
@@ -774,6 +791,8 @@ fn computational_unlock_sse_get_and_reconnect_share_one_authoritative_transition
     assert_event(&later);
     assert!(!later.view.game.computing_hidden && !later.view.game.projects_hidden);
     assert_eq!(later.view.game.console_messages, transition_messages);
+    assert_ops(&later_get);
+    assert_ops(&later.view);
     assert_eq!(
         later
             .view

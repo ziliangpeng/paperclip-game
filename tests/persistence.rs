@@ -1277,7 +1277,15 @@ async fn execute_allocation(
     (receipt, published)
 }
 
-fn assert_allocation_state(view: &RuntimeView, expected: &ProSnapshot, revision_offset: u64) {
+fn assert_allocation_state(
+    view: &RuntimeView,
+    expected: &ProSnapshot,
+    revision_offset: u64,
+    start_update: u64,
+    processor_update: u64,
+    memory_update: Option<u64>,
+    initial_processors: &BigInt,
+) {
     let actual = &view.game.pro;
     assert_eq!(actual.trust, expected.trust);
     assert_eq!(actual.processors, expected.processors);
@@ -1288,7 +1296,21 @@ fn assert_allocation_state(view: &RuntimeView, expected: &ProSnapshot, revision_
         expected.trust_target_predecessor
     );
     assert_eq!(actual.creativity_speed, expected.creativity_speed);
-    assert_eq!(actual.standard_ops, expected.standard_ops);
+    let update = view.game.clock.update_count();
+    let processor_count = actual.processors.amount().mantissa() / Amount::from_i128(1).mantissa();
+    let first_cap_end = memory_update.unwrap_or(update);
+    assert!(first_cap_end >= processor_update);
+    let tenths = (initial_processors * (processor_update - start_update)
+        + &processor_count * (first_cap_end - processor_update))
+        .min(BigInt::from(10_000u32))
+        + processor_count * (update - first_cap_end);
+    let accrued = Amount::from_mantissa(tenths * Amount::from_i128(1).mantissa() / 10u8)
+        .nonnegative()
+        .unwrap();
+    assert_eq!(
+        actual.standard_ops,
+        accrued.min(actual.standard_ops_capacity().unwrap())
+    );
     assert_eq!(actual.temporary_ops, expected.temporary_ops);
     assert_eq!(actual.console_messages, expected.console_messages);
     // Each independent clock tick advances both values. Only a committed
@@ -1377,7 +1399,10 @@ async fn actual_schema_migrations_preserve_processor_allocation_boundaries() {
                 expected.to_canonical_bytes().unwrap()
             );
 
-            let mut revision_offset = startup.revision - startup.state.clock.update_count();
+            let start_update = startup.state.clock.update_count();
+            let initial_offset = startup.revision - start_update;
+            let mut revision_offset = initial_offset;
+            let mut memory_update = None;
             let runtime =
                 GameRuntime::start_from_snapshot(startup.state, startup.revision).unwrap();
             let handle = runtime.handle();
@@ -1389,6 +1414,11 @@ async fn actual_schema_migrations_preserve_processor_allocation_boundaries() {
             )
             .unwrap();
             let (first_p, view) = execute_allocation(&handle, p.clone()).await;
+            let processor_update = if first_p.result.is_ok() {
+                first_p.revision - initial_offset - 1
+            } else {
+                start_update
+            };
             match speed {
                 Ok(speed) => {
                     assert_eq!(first_p.result, Ok(()), "schema {schema}: {case}");
@@ -1406,7 +1436,15 @@ async fn actual_schema_migrations_preserve_processor_allocation_boundaries() {
                     "schema {schema}: {case}"
                 ),
             }
-            assert_allocation_state(&view, &expected.pro, revision_offset);
+            assert_allocation_state(
+                &view,
+                &expected.pro,
+                revision_offset,
+                start_update,
+                processor_update,
+                memory_update,
+                retained_p,
+            );
 
             let (first_m, view) = execute_allocation(&handle, m.clone()).await;
             if *available == 0 {
@@ -1418,6 +1456,7 @@ async fn actual_schema_migrations_preserve_processor_allocation_boundaries() {
                 // There is one slot left after the Processor success or domain
                 // rejection. Memory may fill it even for a retained P above U.
                 assert_eq!(first_m.result, Ok(()));
+                memory_update = Some(first_m.revision - revision_offset - 1);
                 expected.pro.memory = IntegralAmount::from_i128(2);
                 expected.pro.console_messages.rotate_left(1);
                 expected.pro.console_messages[4] =
@@ -1428,7 +1467,15 @@ async fn actual_schema_migrations_preserve_processor_allocation_boundaries() {
                 view.game.pro.standard_ops_capacity().unwrap().to_string(),
                 if *available == 0 { "1000" } else { "2000" }
             );
-            assert_allocation_state(&view, &expected.pro, revision_offset);
+            assert_allocation_state(
+                &view,
+                &expected.pro,
+                revision_offset,
+                start_update,
+                processor_update,
+                memory_update,
+                retained_p,
+            );
             assert!(view.game.pro.available_trust_capacity().amount().is_zero());
 
             for (command, original) in [(p.clone(), first_p), (m.clone(), first_m)] {
@@ -1437,7 +1484,15 @@ async fn actual_schema_migrations_preserve_processor_allocation_boundaries() {
                     replay, original,
                     "same key keeps the first terminal receipt"
                 );
-                assert_allocation_state(&view, &expected.pro, revision_offset);
+                assert_allocation_state(
+                    &view,
+                    &expected.pro,
+                    revision_offset,
+                    start_update,
+                    processor_update,
+                    memory_update,
+                    retained_p,
+                );
             }
             let fresh_key = Command::add_processor(CommandId::new(3).unwrap());
             let (full, view) = execute_allocation(&handle, fresh_key).await;
@@ -1445,11 +1500,27 @@ async fn actual_schema_migrations_preserve_processor_allocation_boundaries() {
                 full.result,
                 Err(CommandRejection::Economy(EconomyError::TrustCapacityFull))
             );
-            assert_allocation_state(&view, &expected.pro, revision_offset);
+            assert_allocation_state(
+                &view,
+                &expected.pro,
+                revision_offset,
+                start_update,
+                processor_update,
+                memory_update,
+                retained_p,
+            );
 
             runtime.shutdown().await.unwrap();
             let final_view = handle.view();
-            assert_allocation_state(&final_view, &expected.pro, revision_offset);
+            assert_allocation_state(
+                &final_view,
+                &expected.pro,
+                revision_offset,
+                start_update,
+                processor_update,
+                memory_update,
+                retained_p,
+            );
             let saved = state_snapshot(&final_view.game, final_view.revision);
             let stopped = persistence.shutdown(final_view).await.unwrap();
             assert_eq!(stopped.last_committed_revision, Some(saved.revision.get()));

@@ -740,6 +740,7 @@ def dom_state(page: Cdp) -> dict[str, Any]:
       nextTrustTarget: document.getElementById('next-trust-target').dataset.canonical,
       standardOps: document.getElementById('standard-ops').dataset.canonical,
       temporaryOps: document.getElementById('temporary-ops').dataset.canonical,
+      combinedOps: document.getElementById('combined-ops').dataset.canonical,
       standardOpsCapacity: document.getElementById('standard-ops-capacity').dataset.canonical,
       computingHidden: document.getElementById('computational-resources').hidden,
       autoClippersHidden: document.getElementById('auto-clippers-panel').hidden,
@@ -1644,7 +1645,7 @@ def run_autoclipper_native_evidence(binary: Path, executable: str, version: str)
         entry_game["marketing_cost"] = "100"
         entry_game.update({
             "available_trust": "0", "next_trust_target": "3000", "standard_ops": "0",
-            "temporary_ops": "0", "standard_ops_capacity": "1000",
+            "temporary_ops": "0", "combined_ops": "0", "standard_ops_capacity": "1000",
         })
         api.assert_production({"game": entry_game}, "1000", "0")
 
@@ -2172,7 +2173,7 @@ def run_main_ui(browser: Browser, state: ProxyState, backend_port: int, page1: C
         "income": "0", "last_sale_revenue": "0", "marketing_level": "1", "memory": "1", "price_per_clip": "0.25",
         "processors": "1", "projects_hidden": True, "trust": "2",
         "available_trust": "0", "next_trust_target": "3000", "standard_ops": "0",
-        "temporary_ops": "0", "standard_ops_capacity": "1000",
+        "temporary_ops": "0", "combined_ops": "0", "standard_ops_capacity": "1000",
         "unsold_clips": "0", "unused_clips": "0", "wire": "1000",
         "wire_quote": "20", "wire_spool_length": "1000",
     })
@@ -2614,6 +2615,7 @@ def check_numeric_helpers(page: Cdp, worktree: Path) -> dict[str, Any]:
       const typedGuards = [
         ['standard_ops', '-0.000000000000000001', 'negative nonnegative Amount', 'fractional Ops preserve negative standard rejection'],
         ['temporary_ops', '-0.000000000000000001', 'negative nonnegative Amount', 'fractional Ops preserve negative temporary rejection'],
+        ['combined_ops', '-0.000000000000000001', 'negative nonnegative Amount', 'combined Ops reject negatives'],
         ['standard_ops_capacity', '1000.000000000000000001', 'fractional integral Amount', 'Ops capacity remains integral'],
       ];
       for (const [field, value, reason, label] of typedGuards) {
@@ -2661,7 +2663,7 @@ def run_numeric_and_ordering(browser: Browser, state: ProxyState, template: dict
             "lifetime_clips": "0", "unsold_clips": "0", "unused_clips": "0",
             "wire": "0", "funds": "0", "auto_clipper_revealed": True,
             "auto_clipper_cost": "6.1", "computing_hidden": False,
-            "standard_ops": "1", "temporary_ops": "2",
+            "standard_ops": "1", "temporary_ops": "2", "combined_ops": "3",
         }),
         fixture_view(template, run_id, 3, {
             "lifetime_clips": "9007199254740993",
@@ -2675,7 +2677,7 @@ def run_numeric_and_ordering(browser: Browser, state: ProxyState, template: dict
             "clips_sold": "9007199254740995", "income": "0.000000000000000001",
             "last_sale_revenue": "0.123",
             "standard_ops": "0.000000000000000001",
-            "temporary_ops": "20.000000000000000001",
+            "temporary_ops": "20.000000000000000001", "combined_ops": "20.000000000000000002",
         }),
         fixture_view(template, run_id, 4, {
             "auto_clipper_revealed": True, "auto_clipper_cost": "6.331",
@@ -2728,6 +2730,7 @@ def run_numeric_and_ordering(browser: Browser, state: ProxyState, template: dict
     assert amount("lifetime-clips") == {"canonical": "0", "display": "0", "title": "0"}
     assert amount("standard-ops") == {"canonical": "1", "display": "1", "title": "1"}
     assert amount("temporary-ops") == {"canonical": "2", "display": "2", "title": "2"}
+    assert amount("combined-ops") == {"canonical": "3", "display": "3", "title": "3"}
     assert amount("standard-ops-capacity")["canonical"] == "1000"
     assert amount("funds")["display"] == "0.00"
     assert amount("auto-clipper-cost") == {"canonical": "6.1", "display": "6.10", "title": "6.1"}
@@ -2750,6 +2753,7 @@ def run_numeric_and_ordering(browser: Browser, state: ProxyState, template: dict
         "last-sale-revenue": "0.123",
         "standard-ops": "0.000000000000000001",
         "temporary-ops": "20.000000000000000001",
+        "combined-ops": "20.000000000000000002",
         "standard-ops-capacity": "1000",
     }
     for element, canonical in expected.items():

@@ -24,13 +24,13 @@ const CLOCK_FIELDS = [
 ];
 const GAME_FIELDS = [
   "auto_clipper_cost", "auto_clipper_rate", "auto_clipper_revealed", "auto_clippers", "available_trust",
-  "clips_sold", "computing_hidden", "console_messages", "demand", "funds", "income", "last_sale_revenue",
+  "clips_sold", "combined_ops", "computing_hidden", "console_messages", "demand", "funds", "income", "last_sale_revenue",
   "lifetime_clips", "marketing_cost", "marketing_level", "memory", "next_trust_target",
   "price_per_clip", "processors", "projects_hidden", "standard_ops", "standard_ops_capacity", "temporary_ops",
   "trust", "unsold_clips", "unused_clips", "wire", "wire_quote", "wire_spool_length",
 ];
 const AMOUNT_FIELDS = [
-  "auto_clipper_cost", "auto_clipper_rate", "auto_clippers", "available_trust", "clips_sold", "demand", "funds",
+  "auto_clipper_cost", "auto_clipper_rate", "auto_clippers", "available_trust", "clips_sold", "combined_ops", "demand", "funds",
   "income", "last_sale_revenue", "lifetime_clips", "marketing_cost", "marketing_level", "memory", "next_trust_target",
   "price_per_clip", "processors", "standard_ops", "standard_ops_capacity", "temporary_ops", "trust",
   "unsold_clips", "unused_clips", "wire", "wire_quote", "wire_spool_length",
@@ -39,7 +39,7 @@ const BOOLEAN_FIELDS = [
   "auto_clipper_revealed", "computing_hidden", "projects_hidden",
 ];
 const NONNEGATIVE_FIELDS = [
-  "auto_clipper_rate", "available_trust", "clips_sold", "demand", "lifetime_clips", "standard_ops",
+  "auto_clipper_rate", "available_trust", "clips_sold", "combined_ops", "demand", "lifetime_clips", "standard_ops",
   "standard_ops_capacity", "temporary_ops", "unsold_clips", "unused_clips", "wire", "wire_spool_length",
 ];
 const INTEGRAL_FIELDS = [

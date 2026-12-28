@@ -78,6 +78,7 @@ const ELEMENT_FIELDS = {
   memory: "memory",
   standard_ops: "standard-ops",
   temporary_ops: "temporary-ops",
+  combined_ops: "combined-ops",
   standard_ops_capacity: "standard-ops-capacity",
   auto_clippers: "auto-clippers",
   auto_clipper_cost: "auto-clipper-cost",

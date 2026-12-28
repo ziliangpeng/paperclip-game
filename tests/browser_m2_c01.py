@@ -196,6 +196,9 @@ def run_lifetime_route(m1: Any, binary: Path, executable: str, version: str) -> 
         revision = receipt["response_body"]["revision"]
         crossing_sse = stream.next_revision(revision)
         assert_unlocked_view(crossing_sse, "2000", "0")
+        assert Decimal(crossing_sse["game"]["standard_ops"]) == min(
+            Decimal("1000"), Decimal(crossing_sse["revision"] - revision) / 10)
+        assert crossing_sse["game"]["combined_ops"] == crossing_sse["game"]["standard_ops"]
         after = wait_current(m1, agent, lambda view: view["game"]["lifetime_clips"] == "2000" and
                              view["game"]["computing_hidden"] is False,
                              "HTTP GET observes the exact native 2000 crossing")
@@ -378,13 +381,20 @@ def run_stranded_route(m1: Any, binary: Path, executable: str, version: str) -> 
                                     "no resource change" in value["status"],
                                     f"native {kind} capacity rejection feedback")
             after = current(agent)
-            for field in ("trust", "available_trust", "next_trust_target", "processors", "memory",
-                          "standard_ops", "temporary_ops", "standard_ops_capacity"):
-                assert after["game"][field] == before["game"][field], (kind, field)
-                assert rejected_dom[{"trust": "trust", "available_trust": "availableTrust",
-                                     "next_trust_target": "nextTrustTarget", "processors": "processors",
-                                     "memory": "memory", "standard_ops": "standardOps",
-                                     "temporary_ops": "temporaryOps", "standard_ops_capacity": "standardOpsCapacity"}[field]] == after["game"][field], field
+            for field, name in (("trust", "trust"), ("available_trust", "availableTrust"),
+                                ("next_trust_target", "nextTrustTarget"), ("processors", "processors"),
+                                ("memory", "memory"), ("temporary_ops", "temporaryOps"),
+                                ("standard_ops_capacity", "standardOpsCapacity")):
+                assert rejected_dom[name] == after["game"][field] == before["game"][field], (kind, field)
+
+            def expected_ops(revision: int) -> Decimal:
+                return min(Decimal("1000"), Decimal(before["game"]["standard_ops"]) +
+                           Decimal(revision - before["revision"]) / 10)
+
+            assert Decimal(after["game"]["standard_ops"]) == expected_ops(after["revision"])
+            assert Decimal(rejected_dom["standardOps"]) == expected_ops(int(rejected_dom["revision"]))
+            assert after["game"]["combined_ops"] == after["game"]["standard_ops"]
+            assert rejected_dom["combinedOps"] == rejected_dom["standardOps"]
             allocation_receipts.append({"request": record["json"], "response": record["response_body"]})
         result = {
             "route": "Unsold < 1 AND Funds < current Wire quote AND Wire < 1",

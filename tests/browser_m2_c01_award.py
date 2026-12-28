@@ -27,7 +27,6 @@ RESOURCE_FIELDS = {
     "memory": "memory",
     "available_trust": "availableTrust",
     "next_trust_target": "nextTrustTarget",
-    "standard_ops": "standardOps",
     "temporary_ops": "temporaryOps",
     "standard_ops_capacity": "standardOpsCapacity",
     "console_messages": "consoleMessages",
@@ -43,6 +42,24 @@ def resources_match(dom: dict[str, Any], game: dict[str, Any]) -> bool:
 def assert_resources(game: dict[str, Any], expected: dict[str, Any]) -> None:
     for field in RESOURCE_FIELDS:
         assert game[field] == expected[field], field
+
+
+def assert_ops(standard: str, temporary: str, combined: str, capacity: str) -> None:
+    assert Decimal("0") <= Decimal(standard) <= Decimal(capacity)
+    assert Decimal(combined) == Decimal(standard) + Decimal(temporary)
+
+
+def assert_view_ops(view: dict[str, Any], expected: Decimal) -> None:
+    game = view["game"]
+    assert Decimal(game["standard_ops"]) == expected, (view["revision"], game, expected)
+    assert_ops(game["standard_ops"], game["temporary_ops"], game["combined_ops"],
+               game["standard_ops_capacity"])
+
+
+def assert_dom_ops(dom: dict[str, Any], expected: Decimal) -> None:
+    assert Decimal(dom["standardOps"]) == expected, (dom, expected)
+    assert_ops(dom["standardOps"], dom["temporaryOps"], dom["combinedOps"],
+               dom["standardOpsCapacity"])
 
 
 def restart_backend(binary: Path, case: dict[str, Any], label: str) -> api.Process:
@@ -74,7 +91,7 @@ def seed_large_checkpoint(database: Path, target_index: int, predecessor: int, t
         snapshot["pro"].update(
             lifetime_clips=prior, unused_clips=prior, unsold_clips="0", clips_sold=prior,
             wire="1", trust=str(target_index - 2), next_trust_target=str(target),
-            trust_target_predecessor=str(predecessor), standard_ops="1.25",
+            trust_target_predecessor=str(predecessor), standard_ops="2000",
             temporary_ops="0.000000000000000001",
         )
         payload = json.dumps(snapshot, separators=(",", ":"))
@@ -113,6 +130,9 @@ def run_large_award(m1: Any, unlock: Any, binary: Path, case: dict[str, Any],
         for field in ("processors", "memory", "standard_ops", "temporary_ops"):
             assert prior_game[field] == pre_saved[field], field
 
+        cap = Decimal("2000")
+        assert_view_ops(before, cap)
+        assert prior_game["combined_ops"] == "2000.000000000000000001"
         expected = {
             **prior_game, "wire": "0", "lifetime_clips": str(target),
             "trust": str(target_index - 1),
@@ -131,11 +151,13 @@ def run_large_award(m1: Any, unlock: Any, binary: Path, case: dict[str, Any],
             baseline_dom = unlock.wait_dom(m1, page, lambda value: resources_match(value, prior_game),
                                            "large real SSE baseline without GET")
             assert baseline_dom["runId"] == before["run_id"]
+            assert_dom_ops(baseline_dom, cap)
             receipt = unlock.native_make(m1, page, state)["response_body"]
             applied_dom = unlock.wait_dom(m1, page, lambda value:
                 resources_match(value, expected) and int(value["revision"]) >= receipt["revision"],
                 "large exact Trust announcement through native SSE")
             assert applied_dom["runId"] == before["run_id"]
+            assert_dom_ops(applied_dom, cap)
             assert applied_dom["headlineTooltip"] == str(target)
             assert applied_dom["headlineText"] == format(target, ",")
             assert state.get_record is not None and not state.get_record["delivered"]
@@ -149,16 +171,19 @@ def run_large_award(m1: Any, unlock: Any, binary: Path, case: dict[str, Any],
             assert frame is not None and frame["revision"] >= receipt["revision"]
         assert frame["run_id"] == before["run_id"]
         assert_resources(frame["game"], expected)
+        assert_view_ops(frame, cap)
         assert frame["game"]["console_messages"].count(message) == 1
         after, after_bytes = large_get(agent)
         assert after["run_id"] == before["run_id"] and after["revision"] >= receipt["revision"]
         assert_resources(after["game"], expected)
+        assert_view_ops(after, cap)
         close_page(browser, page, page_target)
     backend.stop()
     saved = stored.read_snapshot(case["database"], availability_values=UNLOCKED)
     assert saved["revision"] >= receipt["revision"]
     for field in set(RESOURCE_FIELDS) & saved["pro"].keys():
         assert saved["pro"][field] == expected[field], field
+    assert saved["pro"]["standard_ops"] == "2000"
     assert saved["pro"]["trust_target_predecessor"] == str(target)
     assert saved["pro"]["creativity_speed"] == pre_saved["creativity_speed"]
 
@@ -167,10 +192,12 @@ def run_large_award(m1: Any, unlock: Any, binary: Path, case: dict[str, Any],
         recovered, recovered_bytes = large_get(agent)
         assert recovered["run_id"] != frame["run_id"] and recovered["revision"] >= saved["revision"]
         assert_resources(recovered["game"], expected)
+        assert_view_ops(recovered, cap)
         with closing(api.SseClient(case["port"], f"{frame['run_id']}:{frame['revision']}")) as stream:
             reconnected = stream.read_event()
             assert reconnected is not None and reconnected["run_id"] == recovered["run_id"]
             assert_resources(reconnected["game"], expected)
+            assert_view_ops(reconnected, cap)
 
         # No stream headers or frames have been forwarded to this page. Its
         # ready post-restart DOM must come from the real oversized app GET.
@@ -184,6 +211,7 @@ def run_large_award(m1: Any, unlock: Any, binary: Path, case: dict[str, Any],
                 resources_match(value, expected) and value["runId"] == recovered["run_id"],
                 "large exact award recovered by the browser's GET alone")
             assert recovered_dom["headlineTooltip"] == str(target)
+            assert_dom_ops(recovered_dom, cap)
             assert recovered_dom["headlineText"] == format(target, ",")
         finally:
             state.first_stream_release.set()
@@ -191,6 +219,7 @@ def run_large_award(m1: Any, unlock: Any, binary: Path, case: dict[str, Any],
         continued, _ = large_get(agent)
         assert continued["run_id"] == recovered["run_id"]
         assert_resources(continued["game"], expected)
+        assert_view_ops(continued, cap)
         close_page(browser, page, page_target)
     replacement.stop()
     final = stored.read_snapshot(case["database"], availability_values=UNLOCKED)["pro"]
@@ -205,6 +234,7 @@ def run_large_award(m1: Any, unlock: Any, binary: Path, case: dict[str, Any],
         "domRevision": applied_dom["revision"], "recoveredGetDomRevision": recovered_dom["revision"],
         "savedRevision": saved["revision"], "reconnectedSseRevision": reconnected["revision"],
         "sseOnlyBaselineAndAward": True, "getOnlyRecovery": True, "sameOpsAfterRestart": True,
+        "cappedStandardOps": "2000", "combinedOps": prior_game["combined_ops"],
         "duplicateAnnouncements": 0,
     }
 
@@ -280,7 +310,10 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
             "native production unlock before allocation")
         base = two_thousand["game"]
         assert (base["trust"], base["processors"], base["memory"], base["available_trust"]) == ("2", "1", "1", "0"), base
-        assert base["next_trust_target"] == "3000" and base["standard_ops"] == base["temporary_ops"] == "0"
+        assert base["next_trust_target"] == "3000" and base["temporary_ops"] == "0"
+        unlock_revision = native_unlock["response_body"]["revision"]
+        unlock_updates = two_thousand["revision"] - unlock_revision
+        assert_view_ops(two_thousand, min(Decimal("1000"), Decimal(unlock_updates) / 10))
         unlocked_dom = unlock.wait_dom(m1, page, lambda value: value["trust"] == "2" and
                                        not value["computingHidden"] and value["availableTrust"] == "0",
                                        "actual native 2000 unlock before first Trust award")
@@ -292,9 +325,15 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
             before = unlock.current(agent)
             baseline = before["game"]
             for tab in (page, observer):
-                ready = unlock.wait_dom(m1, tab, lambda value: resources_match(value, baseline),
+                ready = unlock.wait_dom(m1, tab, lambda value: resources_match(value, baseline) and
+                                        int(value["revision"]) >= before["revision"],
                                         f"both allocation contexts ready before {kind}")
                 assert ready["runId"] == before["run_id"]
+
+            def before_allocation(revision: int) -> Decimal:
+                return min(Decimal(baseline["standard_ops_capacity"]),
+                           Decimal(baseline["standard_ops"]) +
+                           Decimal(baseline["processors"]) * (revision - before["revision"]) / 10)
 
             def control(value: dict[str, Any]) -> dict[str, Any]:
                 return next(button for button in value["controls"] if button["id"] == button_id)
@@ -303,6 +342,7 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
                 initial = stream.read_event()
                 assert initial is not None
                 assert_resources(initial["game"], baseline)
+                assert_view_ops(initial, before_allocation(initial["revision"]))
                 state.command_release.clear()
                 state.hold_commands = True
                 try:
@@ -324,10 +364,14 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
                     page.press(key, repeat_too=True)
                     m1.settle_dom(page)
                     assert len(state.command_records) == count + 1 and record["forwarded"] == 0
-                    assert resources_match(m1.dom_state(page), baseline)
-                    peer = m1.dom_state(observer)
-                    assert resources_match(peer, baseline) and control(peer)["ariaDisabled"] == "false"
-                    assert_resources(unlock.current(agent)["game"], baseline)
+                    for tab in (page, observer):
+                        held = m1.dom_state(tab)
+                        assert resources_match(held, baseline)
+                        assert control(held)["ariaDisabled"] == ("true" if tab is page else "false")
+                        assert_dom_ops(held, before_allocation(int(held["revision"])))
+                    held_get = unlock.current(agent)
+                    assert_resources(held_get["game"], baseline)
+                    assert_view_ops(held_get, before_allocation(held_get["revision"]))
                 finally:
                     state.hold_commands = False
                     state.command_release.set()
@@ -343,8 +387,16 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
                 "console_messages": baseline["console_messages"][1:] + [benefit],
             }
             assert frame["run_id"] == before["run_id"]
+            def after_allocation(update_revision: int) -> Decimal:
+                return min(Decimal(expected["standard_ops_capacity"]),
+                           before_allocation(revision - 1) +
+                           Decimal(expected["processors"]) * (update_revision - revision) / 10)
+
             assert_resources(frame["game"], expected)
-            assert_resources(unlock.current(agent)["game"], expected)
+            assert_view_ops(frame, after_allocation(frame["revision"]))
+            after_get = unlock.current(agent)
+            assert_resources(after_get["game"], expected)
+            assert_view_ops(after_get, after_allocation(after_get["revision"]))
             dom_revisions = []
             for tab in (page, observer):
                 applied = unlock.wait_dom(m1, tab, lambda value: resources_match(value, expected) and
@@ -352,6 +404,7 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
                     (tab is observer or value["status"].startswith(f"Server applied {label} at revision {revision}.")),
                     f"real {kind} broadcast and benefit in both contexts")
                 assert applied["runId"] == frame["run_id"]
+                assert_dom_ops(applied, after_allocation(int(applied["revision"])))
                 dom_revisions.append(applied["revision"])
             allocation_evidence.append({
                 "type": kind, "awaitedWithoutMutation": True, "duplicateActivations": 0,
@@ -359,6 +412,9 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
                 "processors": expected["processors"], "memory": expected["memory"],
                 "availableTrust": expected["available_trust"],
                 "standardOpsCapacity": expected["standard_ops_capacity"], "benefit": benefit,
+                "standardOpsAtSseRevision": frame["game"]["standard_ops"],
+                "combinedOpsAtSseRevision": frame["game"]["combined_ops"],
+                "onlineOpsVerifiedAgainstSerializedRevisions": True,
             })
             return record
 
@@ -395,7 +451,10 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
             assert (game["processors"], game["memory"]) == (processors, memory)
             assert game["next_trust_target"] == str(successor)
             assert game["console_messages"].count(message) == 1
-            assert game["standard_ops"] == game["temporary_ops"] == "0"
+            assert game["temporary_ops"] == "0"
+            assert Decimal(game["standard_ops"]) >= Decimal(prior["game"]["standard_ops"])
+            assert_ops(game["standard_ops"], game["temporary_ops"], game["combined_ops"],
+                       game["standard_ops_capacity"])
             dom = unlock.wait_dom(m1, page, lambda value: value["trust"] == trust and
                                   value["nextTrustTarget"] == str(successor) and
                                   message in value["consoleMessages"],
@@ -403,7 +462,7 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
             for field, name in (("lifetime_clips", "lifetime"), ("trust", "trust"),
                                 ("available_trust", "availableTrust"), ("next_trust_target", "nextTrustTarget"),
                                 ("processors", "processors"), ("memory", "memory"),
-                                ("standard_ops", "standardOps"), ("temporary_ops", "temporaryOps"),
+                                ("temporary_ops", "temporaryOps"),
                                 ("standard_ops_capacity", "standardOpsCapacity")):
                 assert dom[name] == game[field], (target, field, name)
             assert unlock.current(agent)["game"]["console_messages"].count(message) == 1
@@ -426,7 +485,8 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
         assert after_p["game"]["standard_ops_capacity"] == "1000"
         page_p = unlock.wait_dom(m1, page, lambda value: value["processors"] == "2" and
                                  value["availableTrust"] == "0", "native P=2/available=0 display")
-        assert page_p["memory"] == "1" and page_p["standardOps"] == page_p["temporaryOps"] == "0"
+        assert page_p["memory"] == "1" and page_p["temporaryOps"] == "0"
+        assert page_p["standardOps"] == page_p["combinedOps"]
 
         # A successful Processor allocation is replayed even now that capacity is
         # full. A conflicting type may never turn this cached success into Memory.
@@ -458,13 +518,13 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
                                      "native actual Memory purchase")
         assert (after_m["game"]["trust"], after_m["game"]["processors"],
                 after_m["game"]["memory"], after_m["game"]["available_trust"]) == ("4", "2", "2", "0")
-        assert (after_m["game"]["standard_ops"], after_m["game"]["temporary_ops"],
-                after_m["game"]["standard_ops_capacity"]) == ("0", "0", "2000")
+        assert (after_m["game"]["temporary_ops"], after_m["game"]["standard_ops_capacity"]) == ("0", "2000")
+        assert after_m["game"]["standard_ops"] == after_m["game"]["combined_ops"]
         crossing_game = after_m["game"]
         page_m = unlock.wait_dom(m1, page, lambda value: value["memory"] == "2" and
                                  value["standardOpsCapacity"] == "2000" and value["availableTrust"] == "0",
                                  "native M=2/capacity 2000 display")
-        assert page_m["standardOps"] == page_m["temporaryOps"] == "0"
+        assert page_m["standardOps"] == page_m["combinedOps"] and page_m["temporaryOps"] == "0"
         assert page_m["focus"] == "add-memory"
 
         # Real graceful-stop commit, no offline progress, and actual process restart.
@@ -478,7 +538,10 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
         assert (pro["trust"], pro["processors"], pro["memory"]) == ("4", "2", "2")
         assert (pro["next_trust_target"], pro["trust_target_predecessor"]) == ("8000", "5000")
         assert pro["creativity_speed"] == "1.645271921560140793", pro["creativity_speed"]
-        assert pro["standard_ops"] == pro["temporary_ops"] == "0"
+        assert pro["temporary_ops"] == "0"
+        assert Decimal(pro["standard_ops"]) == min(
+            Decimal("2000"), Decimal(crossing_game["standard_ops"]) +
+            Decimal(saved["clock"]["update_count"] - after_m["clock"]["update_count"]) / 5)
         assert pro["lifetime_clips"] == "5000"
         assert pro["console_messages"].count(expected_announcement) == 1
         close_page(browser, observer, observer_target)
@@ -487,15 +550,23 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
         recovered = unlock.current(agent)
         assert recovered["run_id"] != crossing_sse["run_id"]
         for field in ("lifetime_clips", "trust", "available_trust", "next_trust_target",
-                      "processors", "memory", "standard_ops", "temporary_ops", "standard_ops_capacity"):
+                      "processors", "memory", "temporary_ops", "standard_ops_capacity"):
             assert recovered["game"][field] == crossing_game[field], field
         assert recovered["game"]["console_messages"] == crossing_game["console_messages"]
+
+        def restored_ops(update: int) -> Decimal:
+            return min(Decimal("2000"), Decimal(pro["standard_ops"]) +
+                       Decimal(update - saved["clock"]["update_count"]) / 5)
+
+        assert_view_ops(recovered, restored_ops(recovered["clock"]["update_count"]))
         page.call("Page.reload", {"ignoreCache": True})
         recovered_dom = unlock.wait_dom(m1, page, lambda value: value.get("runId") == recovered["run_id"] and
                                         value["trust"] == "4" and value["nextTrustTarget"] == "8000",
                                         "native refreshed recovered Trust/allocation", timeout=15)
         assert recovered_dom["consoleMessages"].count(expected_announcement) == 1
         assert recovered_dom["standardOpsCapacity"] == "2000"
+        restored_offset = recovered["revision"] - recovered["clock"]["update_count"]
+        assert_dom_ops(recovered_dom, restored_ops(int(recovered_dom["revision"]) - restored_offset))
         unlock.public(agent, "raise_price", "award-post-recovery-continuation")
         continued = unlock.current(agent)
         assert continued["game"]["console_messages"].count(expected_announcement) == 1
@@ -506,7 +577,8 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
             "computing_hidden": False, "projects_hidden": False,
         })
         assert final_saved["pro"]["creativity_speed"] == pro["creativity_speed"]
-        assert final_saved["pro"]["standard_ops"] == final_saved["pro"]["temporary_ops"] == "0"
+        assert final_saved["pro"]["temporary_ops"] == "0"
+        assert Decimal(final_saved["pro"]["standard_ops"]) == restored_ops(final_saved["clock"]["update_count"])
         assert final_saved["pro"]["console_messages"].count(expected_announcement) == 1
         close_page(browser, page, target)
 
@@ -544,7 +616,7 @@ def run(binary: Path, executable: str, version: str) -> dict[str, Any]:
     assert (case["chromeExit"], case["backendExit"]) == (0, 0)
     evidence = {
         "status": "pass", "ciCheckoutSha": os.environ.get("GITHUB_SHA"), "browser": version,
-        "scope": "ENG-TRUST-OPS-CREATIVITY — allocation/speed/allocation-state slice only",
+        "scope": "ENG-TRUST-OPS-CREATIVITY — C01 allocation and Operations slice only",
         "playedTargets": [first["target"], second["target"]],
         "decoderAwardTargetDigits": decoder_award_digits,
         "allocationPending": allocation_evidence, "largeAward": large,

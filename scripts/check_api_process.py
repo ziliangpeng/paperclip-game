@@ -73,6 +73,7 @@ def assert_production(view: dict[str, Any], wire: str, clips: str,
         "memory": "1",
         "standard_ops": "0",
         "temporary_ops": "0",
+        "combined_ops": "0",
         "standard_ops_capacity": "1000",
         "computing_hidden": True,
         "projects_hidden": True,
@@ -92,7 +93,7 @@ def assert_production(view: dict[str, Any], wire: str, clips: str,
         if not stored_model:
             supplied.update({key: economic_values[key] for key in (
                 "trust", "available_trust", "next_trust_target", "processors", "memory",
-                "standard_ops", "temporary_ops", "standard_ops_capacity",
+                "standard_ops", "temporary_ops", "combined_ops", "standard_ops_capacity",
             )})
         expected.update(supplied)
     if availability_values is not None:
@@ -110,6 +111,7 @@ def assert_production(view: dict[str, Any], wire: str, clips: str,
         expected.pop("available_trust")
         expected.pop("next_trust_target")
         expected.pop("standard_ops_capacity")
+        expected.pop("combined_ops")
         for key in ("trust", "processors", "memory", "standard_ops", "temporary_ops"):
             expected[key] = game[key]
     amount_pattern = re.compile(r"^(?:0|-?[1-9][0-9]*)(?:\.[0-9]*[1-9])?$")
@@ -122,10 +124,12 @@ def assert_production(view: dict[str, Any], wire: str, clips: str,
         "demand", "marketing_cost", "clips_sold", "income", "last_sale_revenue",
         "trust", "processors", "memory", "auto_clippers", "auto_clipper_cost",
         "auto_clipper_rate", "available_trust", "next_trust_target", "standard_ops",
-        "temporary_ops", "standard_ops_capacity",
+        "temporary_ops", "combined_ops", "standard_ops_capacity",
     )
     if stored_model:
-        amount_fields = tuple(key for key in amount_fields if key not in {"marketing_cost", "available_trust", "next_trust_target", "standard_ops_capacity"})
+        amount_fields = tuple(key for key in amount_fields if key not in {
+            "marketing_cost", "available_trust", "next_trust_target", "combined_ops", "standard_ops_capacity",
+        })
     assert all(isinstance(game[key], str) and amount_pattern.fullmatch(game[key]) for key in amount_fields), (
         "every public Amount must remain an exact JSON string"
     )
